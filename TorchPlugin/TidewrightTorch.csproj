@@ -1,0 +1,70 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <DedicatedBin Condition="'$(DedicatedBin)' == '' and '$(TorchDir)' != ''">$(TorchDir)\DedicatedServer64</DedicatedBin>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>7.3</LangVersion>
+    <AssemblyName>TidewrightTorch</AssemblyName>
+    <RootNamespace>Tidewright.Torch</RootNamespace>
+    <AssemblyTitle>Tidewright (Torch Server)</AssemblyTitle>
+    <Description>Headless Torch dedicated-server plugin for Tidewright oceans, lakes, rivers, buoyancy, submarines, and WaterModAPI v22 gameplay. Developed by Revale &amp; ToothlessOneX.</Description>
+    <OutputType>Library</OutputType>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DefineConstants>$(DefineConstants);TIDEWRIGHT_HEADLESS</DefineConstants>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <Deterministic>true</Deterministic>
+    <DebugType>none</DebugType>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="TidewrightTorchPlugin.cs" />
+    <Compile Include="..\ClientPlugin\TidewrightPlugin.cs" Link="ClientPlugin\TidewrightPlugin.cs" />
+    <Compile Include="..\ClientPlugin\RenderBus\*.cs" Link="RenderBus\%(Filename)%(Extension)" />
+    <Compile Include="..\WaterCore\Plugin.cs" Link="WaterCore\Plugin.cs" />
+    <Compile Include="..\WaterCore\Credit.cs" Link="WaterCore\Credit.cs" />
+    <Compile Include="..\WaterCore\BiosphereCompatibility.cs" Link="WaterCore\BiosphereCompatibility.cs" />
+    <Compile Include="..\WaterCore\src\**\*.cs" Link="WaterCore\src\%(RecursiveDir)%(Filename)%(Extension)" />
+    <None Include="manifest.xml">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <EmbeddedResource Include="..\WaterCore\assets\embedded\**\*.*">
+      <LogicalName>%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\WaterCore\shaders\water\*.*">
+      <LogicalName>HopelessWater.shaders.%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\WaterCore\shaders\BillboardWater.hlsli">
+      <LogicalName>HopelessWorlds.shaders.BillboardWater.hlsli</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="Torch"><HintPath>$(TorchDir)\Torch.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Torch.API"><HintPath>$(TorchDir)\Torch.API.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="0Harmony"><HintPath>$(HarmonyPath)</HintPath><Private>false</Private></Reference>
+    <Reference Include="Sandbox.Common"><HintPath>$(DedicatedBin)\Sandbox.Common.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Sandbox.Game"><HintPath>$(DedicatedBin)\Sandbox.Game.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Sandbox.Graphics"><HintPath>$(DedicatedBin)\Sandbox.Graphics.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="SpaceEngineers.Game"><HintPath>$(DedicatedBin)\SpaceEngineers.Game.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="VRage"><HintPath>$(DedicatedBin)\VRage.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="VRage.Audio"><HintPath>$(DedicatedBin)\VRage.Audio.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="VRage.Game"><HintPath>$(DedicatedBin)\VRage.Game.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="VRage.Library"><HintPath>$(DedicatedBin)\VRage.Library.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="VRage.Math"><HintPath>$(DedicatedBin)\VRage.Math.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="VRage.Render"><HintPath>$(DedicatedBin)\VRage.Render.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="VRage.NativeWrapper"><HintPath>$(DedicatedBin)\VRage.NativeWrapper.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="HavokWrapper"><HintPath>$(DedicatedBin)\HavokWrapper.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="SharpDX"><HintPath>$(DedicatedBin)\SharpDX.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="SharpDX.Direct3D11"><HintPath>$(DedicatedBin)\SharpDX.Direct3D11.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="SharpDX.D3DCompiler"><HintPath>$(DedicatedBin)\SharpDX.D3DCompiler.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="SharpDX.DXGI"><HintPath>$(DedicatedBin)\SharpDX.DXGI.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="SharpDX.XAudio2"><HintPath>$(DedicatedBin)\SharpDX.XAudio2.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+
+</Project>
