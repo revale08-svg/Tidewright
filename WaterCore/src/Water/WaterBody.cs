@@ -22,33 +22,27 @@ using HopelessWorlds;
 
 namespace HopelessWater
 {
-    internal struct WaterSample
-    {
-        public bool Hit;              // the point is in a lake's column (in the water, or above it)
-        public double Depth;          // metres under the MOVING surface (negative: above it)
-        public double SurfaceRadius;  // the still level, distance from Centre
-        public double Wave;           // the moving surface above the still level here, m (waves + ripples)
-        public Vector3D Centre;       // the planet centre the level is measured from
-        public Vector3D Up;           // unit, away from Centre through the point
-        public string Lake;           // "ice lake 3", "fill 5", "pocket 2"
-        public WaterLake Owner;
-        // 2026-10-28 (owner: "the ice layer on top of the water to be the in game ice with water beneath it, so players can dig through the
-        // voxel ice layer to get into the frozen water"): ice at least IceModel.Walkable thick over this column. The water is still there
-        // under it (Hit stays true: a lake does not freeze solid -- fresh water is densest at 4 C, the ice floats and insulates it), but
-        // its surface is still (Wave 0: no wind on it) and nothing moves on top: no wakes, ripples, splashes or rain rings. The crust itself
-        // is voxel ice in the planet (VoxelIce).
-        public bool Frozen;           // the column is under a walkable crust
-        public double Ice;            // the crust's thickness, m (0 open water)
-        public double IceTop;         // the crust's top, distance from Centre (the level plus the freeboard)
-        // 2026-11-10 RING WATER (Hopeless Ring; the Overlord: "Teach Waters rings"): on a ringworld the water deepens AWAY from its axis.
-        // Centre is then the axis point nearest the sample (so |p - Centre| is p's distance from the axis), SurfaceRadius the still
-        // surface's distance from the axis, Up points TO the axis, and a higher surface (Wave > 0) is a SMALLER distance. Depth and Up are
-        // set as everywhere else; only code that works from SurfaceRadius and |p - Centre| itself must read Ring (DepthOf does).
-        public bool Ring;
-
-        /// <summary>Depth of another point near this one (the eyes over the feet) under the same surface.</summary>
-        public double DepthOf(Vector3D p) { return Ring ? (p - Centre).Length() - (SurfaceRadius - Wave) : SurfaceRadius + Wave - (p - Centre).Length(); }
-    }
+internal struct WaterSample
+{
+    public bool Hit;              // the point is in a lake's column (in the water, or above it)
+    public double Depth;          // metres under the MOVING surface (negative: above it)
+    public double SurfaceRadius;  // the still level, distance from Centre
+    public double Wave;           // the moving surface above the still level here, m (waves + ripples)
+    public Vector3D Centre;       // the planet centre the level is measured from
+    public Vector3D Up;           // unit, away from Centre through the point
+    public string Lake;           // "ice lake 3", "fill 5", "pocket 2"
+    public WaterLake Owner;
+    public bool Frozen;           // the column is under a walkable crust
+    public double Ice;            // the crust's thickness, m (0 open water)
+    public double IceTop;         // the crust's top, distance from Centre (the level plus the freeboard)
+    public bool Ring;
+    // 2026-12-24 Wave2 TrackB: manifest body id + planet for HasTileForBody (Dwate dense lakes fix)
+    public int Body;      // -1=sea, >=0=manifest lake index, -2=none
+    public long PlanetId;
+    public byte Liquid;
+    /// <summary>Depth of another point near this one (the eyes over the feet) under the same surface.</summary>
+    public double DepthOf(Vector3D p) { return Ring ? (p - Centre).Length() - (SurfaceRadius - Wave) : SurfaceRadius + Wave - (p - Centre).Length(); }
+}
 
     /// <summary>One lake as a body: what it is built from, and (sheet lakes) its moving surface.</summary>
     internal sealed class WaterLake
@@ -389,7 +383,7 @@ namespace HopelessWater
         internal static WaterSample At(Vector3D p)
         {
             Interlocked.Increment(ref Queries);
-            var best = new WaterSample { Depth = double.NaN };
+            var best = new WaterSample { Depth = double.NaN, Body = -2 };
             // 2026-10-26 stage B part 2: over a block of Hydro's region that Hydro owns by depth (the shallows), the manifest's bodies are
             // Hydro's to swim (HydroLink.At then asks Hydro's SurfaceAt, which answers there): one swimmer, as one surface is drawn
             var own = HydroLink.Own; bool aside = own != null && own.At(p);
@@ -407,10 +401,11 @@ namespace HopelessWater
             {
                 bool inLakeTile, inSeaTile;
                 InTiles(p, out inLakeTile, out inSeaTile);
-                if (!inLakeTile)                                          // 2026-10-28: a built lake tile owns its basin; a built sea tile owns the sea (no coarse ocean mask leak onto dry hills)
+                // 2026-12-24 TrackB: always consult Still; suppress the still result ONLY if that specific manifest body has a built/dry tile covering p (fixes Dwate 20k lakes hiding sea/other lakes)
+                WaterSample still;
+                if (SheetLakes.Still(p, out still, !inSeaTile))
                 {
-                    WaterSample still;
-                    if (SheetLakes.Still(p, out still, !inSeaTile))
+                    if (!HasTileForBody(p, still.Body, still.PlanetId))
                     {
                         PlanetWater.Freeze(ref still);                       // the manifest's ice where no tile is built (2026-10-28)
                         Interlocked.Increment(ref Hits); if (still.Frozen) Interlocked.Increment(ref FrozenHits);
@@ -444,7 +439,7 @@ namespace HopelessWater
         /// (HydroLink.At asks it where no tile water is); VoxelIce asks At itself for the columns where that matters (a beach by the level).</summary>
         internal static bool AtTiles(List<WaterLake> lakes, Vector3D p, out WaterSample best)
         {
-            best = new WaterSample { Depth = double.NaN };
+            best = new WaterSample { Depth = double.NaN, Body = -2 };
             var own = HydroLink.Own; if (own != null && own.At(p)) return false;
             bool inside = false;
             for (int i = 0; i < lakes.Count; i++)
@@ -490,6 +485,23 @@ namespace HopelessWater
             if (r < 1 || Vector3D.Dot(relative / r, g.Up) < 0.5) return false;
             var uv = g.UV(relative);
             return uv.X >= 0 && uv.Y >= 0 && uv.X < g.N && uv.Y < g.N;
+        }
+
+        /// <summary>2026-12-24 TrackB: true if a built tile or dry manifest tile for exactly this (body,planetId) covers p. Zero alloc. Prevents one lake's tile from suppressing Still of sea or sibling lakes on dense planets (Dwate fix).</summary>
+        static bool HasTileForBody(Vector3D p, int body, long planetId)
+        {
+            if (body < -1) return false;
+            foreach (var e in _snap)
+            {
+                if (e.Sheet == null || e.Body != body || (planetId != 0 && e.PlanetId != planetId)) continue;
+                if (InTile(e, p - e.Centre)) return true;
+            }
+            foreach (var e in SheetLakes.DryManifestTiles)
+            {
+                if (e.Body != body || (planetId != 0 && e.PlanetId != planetId) || !InTile(e, p - e.Centre)) continue;
+                return true;
+            }
+            return false;
         }
 
         static bool Sheet(WaterLake e, Vector3D p, out WaterSample s)

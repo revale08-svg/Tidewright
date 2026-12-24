@@ -340,9 +340,13 @@ namespace HopelessWater
 
         internal static string DefaultShaderCacheDirectory()
         {
-            return Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "SpaceEngineers", "Tidewright", "ShaderCache");
+            string root = null;
+            try { root = VRage.FileSystem.MyFileSystem.UserDataPath; } catch (Exception) { }
+            if (string.IsNullOrEmpty(root))
+                root = AppDomain.CurrentDomain.BaseDirectory;
+            if (string.IsNullOrEmpty(root))
+                root = ".";
+            return Path.Combine(root, "Tidewright", "ShaderCache");
         }
 
         internal static string ComputeCacheKey(string source, string entryPoint, string profile, ShaderFlags flags)

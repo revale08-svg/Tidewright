@@ -2,7 +2,7 @@
 
 - **Type:** Pulsar Client Plugin | Torch Server Plugin
 - **Target:** Space Engineers 1.211 (Warfare 3)
-- **Current Version:** `v0.2.27`
+- **Current Version:** `v0.2.28`
 - **Slot / Bus Contract:** Client `RevRenderBus` owner `Waters`; shared resources `Tidewright/WaterSurfaceMap` and `Tidewright/OceanShoreState`. WaterModAPI v22 on channel `50271`; Water and Hydro multiplayer on `0x4857` and `0x4848`. No DiscoverseBus dependency.
 
 ---
@@ -30,6 +30,26 @@
 ## Version History
 
 All notable features, improvements, and bug fixes for this plugin are recorded here in reverse-chronological order.
+
+## [0.2.28] — 2026-12-24
+
+### Security
+- **Client network authentication & strict bounds validation (Viktor #531 Finding #5):**
+  - **Per-client 128-bit CSPRNG session token:** Server generates a 16-byte cryptographic token per client on Hello (via `System.Security.Cryptography.RNGCryptoServiceProvider`), sends it via unicast, and all subsequent server→client messages include the client's token prefix. Clients validate tokens in constant-time before accepting any packet, preventing SE relay spoofing where a malicious client could call `SendMessageToOthers` on channels `0x4857` / `0x4848`.
+  - **Per-client unicast instead of broadcast:** All server→client sync messages (Clock, Holes, Break, Lakes, Config, GameplayConfig, Exec, Reply) now use authenticated per-client unicast instead of unauthenticated `SendMessageToOthers` broadcast.
+  - **Strict bounds validation on Break packets:** `ReadBreak` now validates size axes (1–64 each), total cells (≤65536), expected bits length matches, and finite position values before any allocation.
+  - **Exec verb allowlist:** `HydroNet.Exec` enforces a strict case-insensitive allowlist of world-state-mutating sync verbs (`fill`, `clear`, `flow`, `dam`, `undam`, `drain`, `flood`, `level`, `remove`, `add`, `source`, `sink`) and explicitly rejects dangerous verbs (`map`, `dump`, `save`, `export`, `import`, `load`, `exec`, `run`, `script`, `debug`, `diag`).
+  - **Reply sanitization:** Incoming `Reply` messages are clamped to 512 chars with control characters stripped.
+  - **Finite value validation:** All incoming ocean/lake/gameplay settings packets validate `!double.IsNaN && !double.IsInfinity` with sane range clamps.
+
+### Fixed
+- **Multiplayer Jakaria Water Mod compatibility (Viktor #531 Non-blocking Note):** On multiplayer clients, `WaterModSuppressor` now defers Water Mod script suppression until `Net.ServerConfirmed` is true (after receiving a valid server Hello/token). Joining a pure Water Mod server without Tidewright keeps Water Mod scripts active and functional.
+- **Client-only sim gating:** Swimming, buoyancy, and gameplay updates on multiplayer clients are now gated until `Net.ServerConfirmed` is true, preventing mismatched client physics when joining non-Tidewright servers.
+- **Dwate/Paradise `Still` underwater rendering:** Fixed underwater rendering issues reported for Still liquid types.
+
+### Changed
+- **README updated:** Reflects `Rev RenderBus` via `<DependencyIds>` recommendation (thin client facade only), `<UserDataPath>\Tidewright\` local files respecting `-appdata`, EarthLike auto-ocean notice, MP Jakaria Water Mod compatibility notes, and CC0 1.0 audio asset verification.
+- **Voxel ice-freezing and `BergIce` removed:** Inactive voxel ice features neutered into safe no-ops (zero `.vx2` save pollution, zero startup texture stall).
 
 ## [0.2.27] — 2026-12-21
 

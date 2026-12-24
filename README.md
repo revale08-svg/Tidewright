@@ -5,15 +5,15 @@
 > [!WARNING]
 > **First Draft / Early Public Release:** This is an initial public draft release. Expect rough edges, untested hardware or mod-list combinations, occasional bugs, and breaking config/API changes as the suite matures. Always back up your saves before testing, and please report issues with your `SpaceEngineers_*.log` and Pulsar `info.log`.
 
-Tidewright **v0.2.27** is a standalone **Space Engineers 1** water plugin for **Pulsar** (client) and **Torch** (dedicated server). It brings GPU-accelerated planetary oceans, multi-elevation lakes, and flowing rivers into Space Engineers with physical hull buoyancy, vanilla submarines, survival gameplay rules, volumetric HDR underwater rendering, and full **`WaterModAPI` v22 (channel `50271`)** drop-in compatibility for third-party Workshop mods.
+Tidewright **v0.2.28** is a standalone **Space Engineers 1** water plugin for **Pulsar** (client) and **Torch** (dedicated server). It brings GPU-accelerated planetary oceans, multi-elevation lakes, and flowing rivers into Space Engineers with physical hull buoyancy, vanilla submarines, survival gameplay rules, volumetric HDR underwater rendering, and full **`WaterModAPI` v22 (channel `50271`)** drop-in compatibility for third-party Workshop mods.
 
-> **Workshop Water Mod (`2200451495`) planet packs:** Tidewright includes a toggleable script suppressor (on by default) that keeps `Data/WaterConfig.xml`, planet definitions, and mod assets mounted while skipping `2200451495`'s C# scripts to avoid double-water conflicts.
+> **Workshop Water Mod (`2200451495`) planet packs:** Tidewright includes a toggleable script suppressor (on by default) that keeps `Data/WaterConfig.xml`, planet definitions, and mod assets mounted while skipping `2200451495`'s C# scripts to avoid double-water conflicts. On multiplayer clients, suppression is deferred until server confirmation to ensure Water Mod works correctly when joining non-Tidewright servers.
 
 ---
 
 ## Standalone or Paired?
 
-**100% Standalone.** Tidewright bundles its own `RenderBus` library and requires zero other plugins to run.
+**Recommended:** Install `Rev RenderBus` via `<DependencyIds>` for multi-plugin GPU composition. Tidewright includes a thin `RenderBus` client facade for standalone use, but the full shared render-pass pipeline requires the standalone `Rev RenderBus` plugin.
 
 ### Recommended Full-Suite Pairings
 Tidewright automatically detects and composes with the rest of the **Rev** plugin suite via lock-free `AppDomain` contracts (zero hard assembly dependencies):
@@ -45,25 +45,41 @@ Tidewright automatically detects and composes with the rest of the **Rev** plugi
 
 ---
 
+## Local Files & Storage
+
+- **Settings & logs:** `<UserDataPath>\Tidewright\config.xml` (respects `-appdata` launch flag). Torch server: `<InstancePath>\Tidewright_Config.xml`.
+- **Per-world state:** Uses `MyAPIGateway.Utilities` world storage for ocean levels, lakes, and gameplay config.
+- **Coast-field cache:** `<UserDataPath>\HopelessWater\coast_cache\` — 4 MiB half-float coast textures with validity checks.
+
+---
+
+## Multiplayer & Jakaria Water Mod Compatibility
+
+- **EarthLike auto-ocean:** EarthLike planets automatically get a default ocean level + hydrostatic crush / block rules from the manifest.
+- **Multiplayer Water Mod servers:** On multiplayer clients, the Water Mod script suppressor is **deferred** until the client confirms the server also runs Tidewright (via authenticated session token). Joining a pure Water Mod server without Tidewright will keep Water Mod active and functional.
+- **Multiplayer Tidewright servers:** Server gameplay state (ocean levels, gameplay rules) syncs automatically to connected clients via authenticated per-client unicast.
+
+---
+
 ## Architecture & Reviewer Guide (Pulsar PluginHub)
 
 This section summarizes the codebase layout and runtime boundaries for human code reviewers:
 
 - **Source layout:**
   - `ClientPlugin/TidewrightPlugin.cs` — Pulsar `IPlugin` entry point, `LoadAssets(string folder)` asset root wiring, `OpenConfigDialog()` settings button, and `Dispose()` teardown.
-  - `ClientPlugin/RenderBus/` — Embedded copy of the `RevRenderBus` DX11 pass/shader coordinator (automatically defers to standalone `Rev RenderBus` if also installed).
+  - `ClientPlugin/RenderBus/` — Thin `RenderBus` client facade (automatically defers to standalone `Rev RenderBus` if also installed; no embedded host copy).
   - `WaterCore/src/Water/` — Ocean/lake rendering (`GpuWater`, `GpuData`, `GpuShader`, `FftSeaDrive`, `UnderwaterEnvironmentPass`, `WaterOptics`), manifest/voxel shoreline builders (`SheetLakes`, `SheetLakes.Manifest`, `SavedVoxelTerrain`, `VoxelShorePatch`), buoyancy (`GridBuoyancy`, `HullDisplacement`), gameplay rules (`WaterBlockGameplay`, `CharacterSurvival`, `EntityWaterPhysics`, `WaterRulesConfig`), `WaterModAPI` v22 (`AeroWater`), and UI (`TidewrightConfigScreen`).
   - `WaterCore/src/Hydro/` — Local flowing rivers, waterfalls, and basin simulation (`HydroSession`, `Stream1D`, `Falls`).
-  - `WaterCore/src/Worlds/` — Shared shader patching (`Pixels`, `FogShader`), `DryRoom` airtight interior masking (`GridWaterMask`), XAudio2 underwater audio filter (`UnderwaterAudioFilter`), and optional `2200451495` script suppressor (`WaterModSuppressor`).
+  - `WaterCore/src/Worlds/` — Shared shader patching (`Pixels`, `FogShader`), `DryRoom` airtight interior masking (`GridWaterMask`), XAudio2 underwater audio filter (`UnderwaterAudioFilter`), network authentication (`Net`), and optional `2200451495` script suppressor (`WaterModSuppressor`).
   - `WaterCore/shaders/` & `WaterCore/assets/` — Plain-text HLSL/HLSLI shaders and textures loaded via `LoadAssets(string folder)` (from-source PluginHub builds) with embedded-resource fallback (prebuilt DLL builds).
   - `TorchPlugin/` — Headless Torch dedicated-server wrapper (`TIDEWRIGHT_HEADLESS`, skips all DX11/audio/UI code).
 - **Safety & Privacy Guarantees:**
-  - **Zero network / HTTP calls:** No `HttpClient`, `WebClient`, sockets, or external telemetry anywhere. Multiplayer sync uses strictly Space Engineers' built-in `MyMultiplayer` / `MyAPIGateway.Multiplayer` packet channels (`0x4857`, `0x4848`, and ModAPI channel `50271`).
+  - **Zero network / HTTP calls:** No `HttpClient`, `WebClient`, sockets, or external telemetry anywhere. Multiplayer sync uses strictly Space Engineers' built-in `MyMultiplayer` / `MyAPIGateway.Multiplayer` packet channels (`0x4857`, `0x4848`, and ModAPI channel `50271`) with per-client 128-bit CSPRNG session tokens for authentication.
   - **Zero `Process.Start` or shell execution.**
   - **Zero obfuscation:** All strings, shaders, and attribution are plain readable source.
   - **Local disk access:**
-    - Pulsar settings & logs: `%AppData%\SpaceEngineers\Tidewright\config.xml` (Torch server: `<InstancePath>\Tidewright_Config.xml`).
-    - Coast-field cache: `%AppData%\SpaceEngineers\HopelessWater\coast_cache\`. `CoastField.cs` stores a 4 MiB, 2048 × 1024 half-float coast texture with a versioned 44-byte header, terrain fingerprint, sea level, and payload checksum. Invalid entries are rebuilt; successful writes use a temporary `.part` file and prune old entries above 24. The `HopelessWater` directory is the preserved internal cache prefix, not a dependency on another plugin.
+    - Pulsar settings & logs: `<UserDataPath>\Tidewright\config.xml` (Torch server: `<InstancePath>\Tidewright_Config.xml`).
+    - Coast-field cache: `<UserDataPath>\HopelessWater\coast_cache\`. `CoastField.cs` stores a 4 MiB, 2048 × 1024 half-float coast texture with a versioned 44-byte header, terrain fingerprint, sea level, and payload checksum. Invalid entries are rebuilt; successful writes use a temporary `.part` file and prune old entries above 24. The `HopelessWater` directory is the preserved internal cache prefix, not a dependency on another plugin.
   - **Background workers:** `WaterSurfaceMap.cs` and `ManifestTileWorker` run off Thread 1, drop stale jobs on session clear, and shut down cleanly on plugin disposal.
   - **Use of `unsafe`:** Strictly confined to 3 files:
     - `GpuWater.cs` — writes directly to CPU-mapped DX11 constant buffers via SharpDX `DataBox.DataPointer`.
@@ -74,16 +90,28 @@ This section summarizes the codebase layout and runtime boundaries for human cod
 
 ---
 
+## Audio Assets
+
+All 24 embedded PCM audio clips are verified **CC0 1.0** (Public Domain). See [CREDITS.md](CREDITS.md) for full attribution and license notices.
+
+---
+
+## Inactive / Removed Features
+
+- **Voxel ice-freezing and `BergIce`:** Removed in v0.2.28. Zero `.vx2` save pollution and zero startup texture stall from inactive ice features.
+
+---
+
 ## Installation
 
 ### Pulsar (Client)
 1. Close Space Engineers.
-2. Install **Tidewright** from Pulsar PluginHub (when listed) **or** extract `Tidewright-Pulsar-v0.2.27.zip` into `%AppData%\Pulsar\Legacy\Local\Tidewright\` (`Tidewright.dll` + `Tidewright.xml`).
+2. Install **Tidewright** from Pulsar PluginHub (when listed) **or** extract `Tidewright-Pulsar-v0.2.28.zip` into `%AppData%\Pulsar\Legacy\Local\Tidewright\` (`Tidewright.dll` + `Tidewright.xml`).
 3. Enable **Tidewright** in Pulsar and launch Space Engineers.
 4. Click **Configure** in Pulsar or type `/water config` in-game to adjust settings.
 
 ### Torch (Dedicated Server)
-1. Stop Torch and drop `Tidewright-Torch-v0.2.27.zip` directly into Torch's `Plugins/` folder.
+1. Stop Torch and drop `Tidewright-Torch-v0.2.28.zip` directly into Torch's `Plugins/` folder.
 2. Start Torch. Server gameplay rules persist in `<InstancePath>\Tidewright_Config.xml` and sync automatically to connected Pulsar clients.
 
 ---

@@ -24,13 +24,22 @@ using VRageMath;
 
 namespace HopelessHydro
 {
-    /// <summary>2026-10-31: where a world's water file is (game-free; test/TorchCheck).</summary>
+    /// <summary>2026-10-31: where a world's water file is (game-free; test/TorchCheck).
+    /// v0.2.28: moved from the save-folder root (which MySessionSnapshot.Save deletes) into Storage/Tidewright/,
+    /// a stable subdirectory that survives saves and does not depend on assembly identity.</summary>
     internal static class PersistPath
     {
-        internal const string FileName = "HopelessHydro.hydro";
+        internal const string FileName = "Tidewright.Hydro.bin";
+        const string LegacyRootName = "HopelessHydro.hydro";
 
-        /// <summary>In the save folder itself (from 2026-10-31).</summary>
-        internal static string InWorld(string save) { return string.IsNullOrEmpty(save) ? null : Path.Combine(save, FileName); }
+        /// <summary>In the save folder's Storage/Tidewright/ subdirectory (from v0.2.28).</summary>
+        internal static string InWorld(string save)
+        {
+            if (string.IsNullOrEmpty(save)) return null;
+            string dir = Path.Combine(save, "Storage", "Tidewright");
+            try { Directory.CreateDirectory(dir); } catch (Exception) { }
+            return Path.Combine(dir, FileName);
+        }
 
         /// <summary>The old place: the plugin's folder, worlds\&lt;sha1 of the save folder&gt;.hydro (up to 2026-10-30).</summary>
         internal static string Legacy(string save, string pluginFolder)
@@ -42,16 +51,20 @@ namespace HopelessHydro
             return Path.Combine(Path.Combine(pluginFolder, "worlds"), key + ".hydro");
         }
 
-        /// <summary>The file to read for this save: the save folder's; else the old place's (legacy: true); null if neither exists.</summary>
+        /// <summary>The old world-root location (2026-10-31 to v0.2.27, deleted by MySessionSnapshot.Save).</summary>
+        static string LegacyWorldRoot(string save) { return string.IsNullOrEmpty(save) ? null : Path.Combine(save, LegacyRootName); }
+
+        /// <summary>The file to read for this save: the Storage/Tidewright/ path; else the old world-root's; else the old plugin-folder's; null if none exists.</summary>
         internal static string ToRead(string save, string pluginFolder, out bool legacy)
         {
             legacy = false;
             string w = InWorld(save); if (w != null && File.Exists(w)) return w;
+            string wr = LegacyWorldRoot(save); if (wr != null && File.Exists(wr)) { legacy = true; return wr; }
             string l = Legacy(save, pluginFolder); if (l != null && File.Exists(l)) { legacy = true; return l; }
             return null;
         }
 
-        /// <summary>An old world's water: copy it into the save folder (once; an existing file there is kept). Returns the new path or null.</summary>
+        /// <summary>An old world's water: copy it into Storage/Tidewright/ (once; an existing file there is kept). Returns the new path or null.</summary>
         internal static string Migrate(string legacyFile, string save)
         {
             string w = InWorld(save); if (w == null || legacyFile == null || !File.Exists(legacyFile)) return null;

@@ -426,14 +426,10 @@ namespace HopelessWater
             var cam = MyAPIGateway.Session != null ? MyAPIGateway.Session.Camera : null;
             var we = MyAPIGateway.Session != null ? MyAPIGateway.Session.WeatherEffects : null;
             if (cam == null || we == null) return;
-            var w = DisplayedSea.VisualAt(cam.Position);   // 0.1.3: depth under the surface the GPU draws (displayed pair, presentation clock, chop); WaterBody.At stays for physics
-            // 5 cm each way before switching (CHOSEN): with the eye right at the moving surface the fog
-            // otherwise flips with every passing ripple (0.6.0 log: a dozen switches in three seconds).
+            var w = DisplayedSea.VisualAt(cam.Position);
             if (w.Hit && w.Owner != null)
             {
                 HopelessWorlds.DryRoom.Tick(cam.Position);
-                // 0.10.3 (from 0.10.2): the sea's own depth stays -- in a drained room the fog is kept (tagged as the room's,
-                // so the patched fog does not paint the room) for the water seen through its windows
             }
             var opticsPub = w.Hit && w.Owner != null ? WaterOptics.Of(OpticsType(w.Owner, cam.Position)) : WaterOptics.Of(WaterOptics.Default);
             Vector3 huePub, sigPub;
@@ -454,7 +450,8 @@ namespace HopelessWater
                 else if (w.Owner.Waves != null) ampPub = 0.5 * w.Owner.Waves.Hs;
             }
             bool inDryRoom = W.DryRoom.Glass || GridWaterMask.Contains(cam.Position);
-            bool under = w.Hit && w.Owner != null && w.Owner.Sheet != null &&
+            // 2026-12-24 TrackB: Still samples have Owner==null; allow under for them too. Guard every Owner deref inside if(under) to prevent NRE on manifest Still hits.
+            bool under = w.Hit && (w.Owner == null || w.Owner.Sheet != null) &&
                 w.Depth > DisplayedSea.UnderwaterEpsilon &&
                 (W.DryRoom.Glass || !GridWaterMask.Contains(cam.Position));
             if (under || !HopelessHydro.HydroSession.Underwater)
@@ -462,39 +459,26 @@ namespace HopelessWater
             Underwater = under;
             if (under)
             {
-                // Colour: the deep water's own colour, made a fog brightness of 0.08 at its bluest (CHOSEN),
-                // dimmed as the sun goes down. Density: the green extinction, so half the light is gone in 5.8 m.
                 Vector3D sun = (Vector3D)MySector.DirectionToSunNormalized;
                 double day = Math.Max(0.05, Math.Min(1, (Vector3D.Dot(sun, w.Up) + 0.1) / 0.4));
                 double immersion = Revale.WaterVisuals.VisualSupport.Immersion;
                 double submerged = Math.Max(0, 1 - Math.Exp(-Math.Max(0,w.Depth) / 2));
-                // stage 3: under methane or the bloom (a manifest body's liquid) the engine's own fog, untagged, as in Hydro (LiquidFog)
                 Vector3 plainCol; float plainDensity; double plainK;
-                if (W.LiquidFog.Plain(w.Owner.Liquid, w.Depth, day, immersion, submerged, out plainCol, out plainDensity, out plainK))
+                byte liquid = w.Owner != null ? w.Owner.Liquid : w.Liquid;
+                if (W.LiquidFog.Plain(liquid, w.Depth, day, immersion, submerged, out plainCol, out plainDensity, out plainK))
                 {
                     we.FogColorOverride = plainCol; we.FogDensityOverride = plainDensity;
                     we.FogMultiplierOverride = 1f; we.FogSkyboxOverride = 1f; we.FogAtmoOverride = 1f;
                     Sunlight(we, w.Depth, Vector3D.Dot(sun, w.Up), immersion, plainK, W.LiquidFog.SunFloor);
                     SunFlare.Apply(true);
-                    if (!_fogSet) Log.Line("moving surface: under " + W.Liquids.Of(w.Owner.Liquid).Name + " -- plain fog, density " + plainDensity + " /m");
+                    if (!_fogSet) Log.Line("moving surface: under " + W.Liquids.Of(liquid).Name + " -- plain fog, density " + plainDensity + " /m");
                     _fogSet = true;
                     return;
                 }
-                // Hue: HW_BODY's (FogShader.Hue, within a fraction of Body / m), carrying the water's up vector;
-                // the multiplier below carries the camera's depth. Together they let the patched engine fog
-                // count only the water part of a view that leaves through the surface (FogShader).
-                // At great depth direct sunlight is gone, but a black fog target makes the
-                // unfogged planet LOD and sky stand out as bright cut-outs. Keep a small
-                // water-coloured ambient floor for the final view-distance veil.
-                // 2026-10-31 THE WATER'S TYPE (worlds/WaterOptics): its clarity and light by type and place, with the GAMEPLAY floors
-                // (sight >= 10 m, light >= 0.035). The fog's hue stays HW_BODY's (the patched fog decodes it); its level and density vary.
-                var optics = WaterOptics.Of(OpticsType(w.Owner, cam.Position));
-                // 2026-10-31: the sun first -- the fog's light is a share of what the sun lights at this depth (WaterOptics.Underwater)
+                var optics = w.Owner != null ? WaterOptics.Of(OpticsType(w.Owner, cam.Position)) : WaterOptics.Of(WaterType.CoolOpen);
                 double sunNow;
                 if (HopelessWorlds.DryRoom.Glass)
                 {
-                    // 0.10.3 (from 0.10.2): in a drained room's air the room keeps the game's sun (ours is put back); the light for the
-                    // water at the window is what reaches this depth, and its share is kept for the window's sprite (DryRoom.SunKeep).
                     if (_sunSet && we.SunIntensityOverride == _sunMine) we.SunIntensityOverride = _sunBefore;
                     _sunSet = false;
                     float? baseSun = _sunBefore ?? SectorSunIntensity();
@@ -516,16 +500,11 @@ namespace HopelessWater
                 WaterOptics.CoastalDeep(optics, Math.Max(0, w.Depth), out underHue, out underSig);
                 W.FogShader.EncodeColour(bright, underHue.X, underHue.Y, underHue.Z, out cr, out cg, out cb);
                 if (underSig.Y <= 0) underSig.Y = UnderwaterState.SigmaCoast.Y;
-                WaterOptics.Frame(bright, density, optics);   // 2026-10-31: the shafts take their light and fade from this
+                WaterOptics.Frame(bright, density, optics);
                 var c = new Vector3D(cr, cg, cb);
                 we.FogColorOverride = new Vector3(cr, cg, cb);
-                // The density carries FogShader's tag: the patched engine fog then fades red first (per channel).
-                we.FogDensityOverride = W.FogShader.FogTag(density, W.FogShader.Debug, WaterOptics.FogClass(optics), HopelessWorlds.DryRoom.Glass, optics.Type == WaterType.Eutrophic);   // 0.10.3: the room form in a drained room
+                we.FogDensityOverride = W.FogShader.FogTag(density, W.FogShader.Debug, WaterOptics.FogClass(optics), HopelessWorlds.DryRoom.Glass, optics.Type == WaterType.Eutrophic);
                 we.FogMultiplierOverride = W.FogShader.EncodeMult(w.Depth);
-                // Sky and atmosphere are only ever seen through the surface from under water: the underside fogs
-                // them by the real water path (and the wash fades the grazing horizon), so the engine leaves them.
-                // Both carry the camera depth and the water's up as tiny integers (W.FogShader.EncodeSky/EncodeAtmo,
-                // second route beside the colour and multiplier); their own fog stays under 0.11%.
                 we.FogSkyboxOverride = W.FogShader.EncodeSky(w.Depth);
                 we.FogAtmoOverride = W.FogShader.EncodeAtmo(upW.X, upW.Y, upW.Z);
                 SunFlare.Apply(true);

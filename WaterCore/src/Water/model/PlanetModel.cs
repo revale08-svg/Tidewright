@@ -146,7 +146,7 @@ namespace HopelessWater.Model
 
         void Run() { ClimateStep(); DrainStep(); JoinTree(); Settle(); FillPaintedMethane(); FillSeaToRim(); BloomStep(); RiversStep(); }
 
-        // 0.10.2 (recovered by decompiling; the original's comments are lost). On a 2048 x 1024 latitude-longitude grid, each row is
+        // 0.10.2 (ToothlessOneX's own rainfall/continentality code, recovered on 2026-11-03 from his own compiled HopelessWater 0.10.2 build after the original source file was lost; contains no Space Engineers or third-party code). On a 2048 x 1024 latitude-longitude grid, each row is
         // walked downwind from the sea (easterlies under 30 and over 60 degrees, westerlies between): air leaves the sea saturated,
         // its moisture decays over the recycling length and is capped by what the rising ground lets it hold (Clausius-Clapeyron,
         // SatVapourPa with the lapse rate), and what it loses falls as rain. Each row's rain is made relative to its mean, smoothed

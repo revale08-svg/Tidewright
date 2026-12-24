@@ -181,7 +181,7 @@ namespace HopelessWater
         /// <summary>The still level where no tile is built. Waves are 0. A ship the camera has left still floats.</summary>
         internal static bool Still(Vector3D p, out WaterSample s, bool allowSea = true)
         {
-            s = new WaterSample();
+            s = new WaterSample { Body = -2 };
             var surf = _surf; var m = _man;
             if (surf == null || m == null) return false;
             Vector3D rel = p - surf.Centre;
@@ -193,17 +193,20 @@ namespace HopelessWater
             double activeSea = allowSea ? ActiveSeaLevel(m, _manK, shift) : double.NaN;
             double level = double.NaN;
             string name = null;
+            int bodyIdx = -2;
+            byte liq = 0;
             if (allowSea && !double.IsNaN(m.SeaRadius) && (m.Ocean(dir) || customSea))
             {
                 double candidate = m.SeaRadius * _manK + shift;
-                if (!customSea || m.Ocean(dir) || r < candidate) { level = candidate; name = "sea"; }
+                if (!customSea || m.Ocean(dir) || r < candidate) { level = candidate; name = "sea"; bodyIdx = -1; liq = m.SeaKind; }
             }
             else if (m.Lakes != null)
             {
                 int L = m.LakeAt(dir);
                 if (L >= 0 && L < m.Lakes.Length)
                 {
-                    level = m.Lakes[L].Level * _manK + shift; name = "lake";
+                    level = m.Lakes[L].Level * _manK + shift; name = "lake"; bodyIdx = L;
+                    liq = BodyLiquid(m, L);
                     if (!BasinLevel(L, ref level)) return false;
                     if (IsLakeSubmergedUnderSea(level, activeSea)) return false;
                 }
@@ -212,7 +215,7 @@ namespace HopelessWater
             double minR = surf.Planet != null && surf.Planet.MinimumRadius > 0 ? surf.Planet.MinimumRadius : (m.MinRadius > 0 ? m.MinRadius * _manK : 0.0);
             if (PlanetWater.BelowBedrock(r, minR, level)) return false;
             s.Hit = true; s.Centre = surf.Centre; s.Up = dir; s.SurfaceRadius = level; s.Wave = 0;
-            s.Depth = level - r; s.Lake = name;
+            s.Depth = level - r; s.Lake = name; s.Body = bodyIdx; s.PlanetId = surf.PlanetId; s.Liquid = liq;
             return true;
         }
         internal static string DrawsSub { get { return _drawsSub; } }

@@ -13,6 +13,8 @@
 //     mod's), the first byte of each message says what it is.
 using System;
 using System.Collections.Generic;
+using System.Security.Cryptography;
+using System.Threading;
 using Sandbox.ModAPI;
 using VRage.Game.ModAPI;
 using VRage.ModAPI;
@@ -34,6 +36,161 @@ namespace HopelessWorlds
         internal static bool Authority { get { var mp = MyAPIGateway.Multiplayer; return mp == null || !mp.MultiplayerActive || mp.IsServer; } }
         /// <summary>A player's plugin in a multiplayer game (not the server).</summary>
         internal static bool Client { get { return Multiplayer && !Authority; } }
+
+        // ------------------------------------------------------------------ session token authentication (Viktor #531 Finding #5)
+        // A malicious client can call SendMessageToOthers on our channels; SE relays it so receivers see fromServer=true.
+        // Fix: per-client 128-bit CSPRNG session token, sent unicast; clients validate token in constant-time before accepting.
+
+        internal const int TokenLength = 16;
+        static readonly Dictionary<ulong, byte[]> _clientTokens = new Dictionary<ulong, byte[]>();
+        static byte[] _myToken;  // client's own token received from server
+        static readonly object _tokenLock = new object();
+        static RNGCryptoServiceProvider _rng;
+
+        /// <summary>True when singleplayer, listen-server host, or MP client that received a valid server Hello/token reply.
+        /// Reset to false on session unload. Gates client-only swim/buoyancy/gameplay and WaterModSuppressor MP logic.</summary>
+        internal static volatile bool ServerConfirmed;
+
+        /// <summary>Server: generate and store a 16-byte CSPRNG token for a client, return it for unicast.</summary>
+        internal static byte[] GenerateClientToken(ulong steamId)
+        {
+            if (!Authority) return null;
+            lock (_tokenLock)
+            {
+                if (_rng == null) _rng = new RNGCryptoServiceProvider();
+                var token = new byte[TokenLength];
+                _rng.GetBytes(token);
+                _clientTokens[steamId] = token;
+                return token;
+            }
+        }
+
+        /// <summary>Server: get the stored token for a client (null if not registered).</summary>
+        internal static byte[] GetClientToken(ulong steamId)
+        {
+            lock (_tokenLock)
+            {
+                byte[] token;
+                return _clientTokens.TryGetValue(steamId, out token) ? token : null;
+            }
+        }
+
+        /// <summary>Server: remove token when player leaves.</summary>
+        internal static void RemoveClientToken(ulong steamId)
+        {
+            lock (_tokenLock) { _clientTokens.Remove(steamId); }
+        }
+
+        /// <summary>Client: store the token received from server.</summary>
+        internal static void SetMyToken(byte[] token)
+        {
+            if (token == null || token.Length != TokenLength) return;
+            lock (_tokenLock)
+            {
+                _myToken = new byte[TokenLength];
+                Buffer.BlockCopy(token, 0, _myToken, 0, TokenLength);
+                ServerConfirmed = true;
+            }
+        }
+
+        /// <summary>Client: get our stored token (null if none).</summary>
+        internal static byte[] GetMyToken()
+        {
+            lock (_tokenLock) { return _myToken; }
+        }
+
+        /// <summary>Constant-time comparison to prevent timing attacks. Returns true if equal.</summary>
+        internal static bool VerifySessionToken(byte[] expected, byte[] actual, int actualOffset)
+        {
+            if (expected == null || actual == null) return false;
+            if (actualOffset < 0 || actualOffset + TokenLength > actual.Length) return false;
+            if (expected.Length != TokenLength) return false;
+            int diff = 0;
+            for (int i = 0; i < TokenLength; i++)
+                diff |= expected[i] ^ actual[actualOffset + i];
+            return diff == 0;
+        }
+
+        /// <summary>Clear all tokens on session unload.</summary>
+        internal static void ClearTokens()
+        {
+            lock (_tokenLock)
+            {
+                _clientTokens.Clear();
+                _myToken = null;
+            }
+            ServerConfirmed = Authority;  // SP/host stays confirmed; MP client resets to false
+        }
+
+        /// <summary>Get all connected client steam IDs with tokens (for per-client unicast).</summary>
+        internal static List<ulong> GetTokenizedClients()
+        {
+            lock (_tokenLock) { return new List<ulong>(_clientTokens.Keys); }
+        }
+
+        // ------------------------------------------------------------------ bounds validation helpers (Viktor #531)
+
+        /// <summary>Validate Break packet header: size axes 1-64, total cells ≤65536, expected bits length matches.</summary>
+        internal static bool ValidateBreakHeader(int sizeX, int sizeY, int sizeZ, int bitsLen, int payloadLen, int bitsOffset)
+        {
+            if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return false;
+            if (sizeX > 64 || sizeY > 64 || sizeZ > 64) return false;
+            long totalCells = (long)sizeX * sizeY * sizeZ;
+            if (totalCells > 65536) return false;
+            int expectedBitsLen = (int)((totalCells + 7) / 8);
+            if (bitsLen != expectedBitsLen) return false;
+            if (bitsOffset < 0 || bitsLen < 0) return false;
+            if (bitsOffset + bitsLen > payloadLen) return false;
+            return true;
+        }
+
+        static readonly HashSet<string> _allowedExecVerbs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "fill", "clear", "flow", "dam", "undam", "drain", "flood", "level", "remove", "add", "source", "sink"
+        };
+
+        /// <summary>Check if an Exec verb is in the allowed server->client sync allowlist.</summary>
+        internal static bool IsAllowedClientExecVerb(string cmd)
+        {
+            if (string.IsNullOrEmpty(cmd)) return false;
+            var parts = cmd.Trim().Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) return false;
+            string verb = parts[0];
+            // Explicit blocklist of dangerous verbs
+            if (verb.Equals("map", StringComparison.OrdinalIgnoreCase)) return false;
+            if (verb.Equals("dump", StringComparison.OrdinalIgnoreCase)) return false;
+            if (verb.Equals("save", StringComparison.OrdinalIgnoreCase)) return false;
+            if (verb.Equals("export", StringComparison.OrdinalIgnoreCase)) return false;
+            if (verb.Equals("import", StringComparison.OrdinalIgnoreCase)) return false;
+            if (verb.Equals("load", StringComparison.OrdinalIgnoreCase)) return false;
+            if (verb.Equals("exec", StringComparison.OrdinalIgnoreCase)) return false;
+            if (verb.Equals("run", StringComparison.OrdinalIgnoreCase)) return false;
+            if (verb.Equals("script", StringComparison.OrdinalIgnoreCase)) return false;
+            if (verb.Equals("debug", StringComparison.OrdinalIgnoreCase)) return false;
+            if (verb.Equals("diag", StringComparison.OrdinalIgnoreCase)) return false;
+            if (verb.Equals("diagnostic", StringComparison.OrdinalIgnoreCase)) return false;
+            return _allowedExecVerbs.Contains(verb);
+        }
+
+        /// <summary>Validate a double value: finite and within sane range.</summary>
+        internal static bool IsFiniteInRange(double v, double min, double max)
+        {
+            return !double.IsNaN(v) && !double.IsInfinity(v) && v >= min && v <= max;
+        }
+
+        /// <summary>Clamp and sanitize Reply text: max 512 chars, strip control chars.</summary>
+        internal static string SanitizeReply(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            if (text.Length > 512) text = text.Substring(0, 512);
+            var sb = new System.Text.StringBuilder(text.Length);
+            foreach (char c in text)
+            {
+                if (c >= 32 || c == '\n' || c == '\r' || c == '\t')
+                    sb.Append(c);
+            }
+            return sb.ToString();
+        }
 
         static readonly List<IMyPlayer> _players = new List<IMyPlayer>();
         /// <summary>The positions the plugin works round: the local player (or the camera), or on a dedicated server every player's

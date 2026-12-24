@@ -28,7 +28,7 @@
     <Compile Include="..\WaterCore\Credit.cs" Link="WaterCore\Credit.cs" />
     <Compile Include="..\WaterCore\BiosphereCompatibility.cs" Link="WaterCore\BiosphereCompatibility.cs" />
     <Compile Include="..\WaterCore\src\**\*.cs" Link="WaterCore\src\%(RecursiveDir)%(Filename)%(Extension)" />
-    <Content Include="..\Tidewright.xml" Link="Tidewright.xml">
+    <Content Include="..\PluginHub\Tidewright.xml" Link="PluginHub\Tidewright.xml">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>

@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Text;
+using HarmonyLib;
 using Sandbox.Definitions;
 using Sandbox.Game;
 using Sandbox.Game.Entities;
@@ -56,6 +59,14 @@ namespace HopelessWater
         static readonly Dictionary<long, double> _lastImpactTime = new Dictionary<long, double>();
         static readonly List<long> _pruneGrids = new List<long>();
         static readonly HashSet<long> _processedGrids = new HashSet<long>();
+
+        // v0.2.28 (#531 Finding #3): save-safe block suppression -- Harmony patch on MySession.GetSector
+        const string GetSectorHarmonyId = "tidewright.getsector";
+        const string SubmergedStoreName = "Tidewright.SubmergedBlocks.txt";
+        static Harmony _getSectorHarmony;
+        static bool _submergedLoaded;
+        static readonly Dictionary<long, bool> _persistedSuppressed = new Dictionary<long, bool>();
+        [ThreadStatic] static List<KeyValuePair<IMyFunctionalBlock, bool>> _restoreScratch;
 
         struct WatchedBlock
         {
@@ -117,6 +128,7 @@ namespace HopelessWater
         internal static void Tick(MySession session)
         {
             if (session == null || !session.Ready) return;
+            if (!_submergedLoaded) { LoadSubmergedBlocks(); InstallGetSectorPatch(); }
             WaterRulesConfig.AdoptWorkshopConfigs();
             _tick++;
 
@@ -284,6 +296,7 @@ namespace HopelessWater
 
         internal static void SessionEnding()
         {
+            UninstallGetSectorPatch();
 #if !TIDEWRIGHT_HEADLESS
             if (_explosionHooked)
             {
@@ -301,6 +314,8 @@ namespace HopelessWater
             _impactScratch.Clear();
             _impactSeen.Clear();
             _blockScratch.Clear();
+            _persistedSuppressed.Clear();
+            _submergedLoaded = false;
             LocalGridCrushRatio = 0f;
             LocalGridPressureKpa = 0f;
             LocalGridDepthMeters = 0;
@@ -471,6 +486,12 @@ namespace HopelessWater
                     bool savedVal;
                     if (_savedScratch.TryGetValue(functional.EntityId, out savedVal))
                         wb.SavedEnabled = savedVal;
+                    else
+                    {
+                        bool persisted;
+                        if (_persistedSuppressed.TryGetValue(functional.EntityId, out persisted))
+                            wb.SavedEnabled = persisted;
+                    }
                     cache.WatchedBlocks.Add(wb);
                 }
             }
@@ -611,7 +632,12 @@ namespace HopelessWater
                 {
                     if (wb.Functional.Enabled)
                     {
-                        if (!wb.SavedEnabled.HasValue) wb.SavedEnabled = true;
+                        if (!wb.SavedEnabled.HasValue)
+                        {
+                            wb.SavedEnabled = true;
+                            _persistedSuppressed[wb.Functional.EntityId] = true;
+                            SaveSubmergedBlocks();
+                        }
                         wb.Functional.Enabled = false;
                     }
                     if (wb.SavedEnabled.HasValue) LastDisabledBlocks++;
@@ -620,6 +646,8 @@ namespace HopelessWater
                 {
                     wb.Functional.Enabled = wb.SavedEnabled.Value;
                     wb.SavedEnabled = null;
+                    if (_persistedSuppressed.Remove(wb.Functional.EntityId))
+                        SaveSubmergedBlocks();
                 }
                 wb.WasUnderwater = under;
                 cache.WatchedBlocks[i] = wb;
@@ -628,16 +656,19 @@ namespace HopelessWater
 
         static void RestoreGrid(GridCache cache)
         {
+            bool changed = false;
             for (int i = 0; i < cache.WatchedBlocks.Count; i++)
             {
                 WatchedBlock wb = cache.WatchedBlocks[i];
                 if (wb.SavedEnabled.HasValue && wb.Functional != null)
                 {
                     wb.Functional.Enabled = wb.SavedEnabled.Value;
+                    if (_persistedSuppressed.Remove(wb.Functional.EntityId)) changed = true;
                     wb.SavedEnabled = null;
                     cache.WatchedBlocks[i] = wb;
                 }
             }
+            if (changed) SaveSubmergedBlocks();
         }
 
         static void TickCollectors(IMyCubeGrid grid, GridCache cache)
@@ -899,6 +930,148 @@ namespace HopelessWater
             }
             else if (ShouldCloseParachute(alt, gridRadius, gridSpeed, para.OpenRatio))
                 para.CloseDoor();
+        }
+
+        // ---- v0.2.28 (#531 Finding #3): Two-layer save-safe submerged block restoration ----
+        // Layer 1: Harmony Prefix+Finalizer on MySession.GetSector() restores Enabled right before
+        // SANDBOX_0_0_0_.sbs serializes block states, then re-suppresses in Finalizer.
+        // Layer 2: World-storage persistence (Tidewright.SubmergedBlocks.txt) recovers blocks even after crashes.
+
+        internal static string SerializeSuppressedBlocks(IDictionary<long, bool> map)
+        {
+            if (map == null || map.Count == 0) return string.Empty;
+            var sb = new System.Text.StringBuilder();
+            sb.Append("# Tidewright suppressed underwater blocks (entityId=originalEnabled)\n");
+            foreach (var kv in map)
+            {
+                sb.Append(kv.Key.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                  .Append('=')
+                  .Append(kv.Value ? '1' : '0')
+                  .Append('\n');
+            }
+            return sb.ToString();
+        }
+
+        internal static void DeserializeSuppressedBlocks(string text, IDictionary<long, bool> into)
+        {
+            if (into == null) return;
+            into.Clear();
+            if (string.IsNullOrEmpty(text)) return;
+            using (var sr = new System.IO.StringReader(text))
+            {
+                string line;
+                while ((line = sr.ReadLine()) != null)
+                {
+                    line = line.Trim();
+                    if (line.Length == 0 || line[0] == '#') continue;
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    long id;
+                    if (!long.TryParse(line.Substring(0, eq), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out id))
+                        continue;
+                    string val = line.Substring(eq + 1).Trim();
+                    into[id] = (val == "1" || string.Equals(val, "true", StringComparison.OrdinalIgnoreCase));
+                }
+            }
+        }
+
+        static void LoadSubmergedBlocks()
+        {
+            _submergedLoaded = true;
+            _persistedSuppressed.Clear();
+            try
+            {
+                var u = MyAPIGateway.Utilities;
+                if (u == null || !u.FileExistsInWorldStorage(SubmergedStoreName, typeof(WaterBlockGameplay))) return;
+                using (var r = u.ReadFileInWorldStorage(SubmergedStoreName, typeof(WaterBlockGameplay)))
+                    DeserializeSuppressedBlocks(r.ReadToEnd(), _persistedSuppressed);
+            }
+            catch (Exception ex) { Log.Line("water blocks: load suppressed store failed -- " + ex.Message); }
+        }
+
+        static void SaveSubmergedBlocks()
+        {
+            try
+            {
+                var u = MyAPIGateway.Utilities;
+                if (u == null) return;
+                string data = SerializeSuppressedBlocks(_persistedSuppressed);
+                using (var w = u.WriteFileInWorldStorage(SubmergedStoreName, typeof(WaterBlockGameplay)))
+                    w.Write(data);
+            }
+            catch (Exception ex) { Log.Line("water blocks: save suppressed store failed -- " + ex.Message); }
+        }
+
+        static void InstallGetSectorPatch()
+        {
+            if (_getSectorHarmony != null) return;
+            try
+            {
+                var getSector = typeof(MySession).GetMethod("GetSector",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic,
+                    null, new[] { typeof(bool) }, null);
+                if (getSector == null) { Log.Line("water blocks: MySession.GetSector(bool) not found"); return; }
+                var h = new Harmony(GetSectorHarmonyId);
+                var pre = new HarmonyMethod(typeof(WaterBlockGameplay), nameof(GetSectorPrefix));
+                var fin = new HarmonyMethod(typeof(WaterBlockGameplay), nameof(GetSectorFinalizer));
+                h.Patch(getSector, prefix: pre, finalizer: fin);
+                _getSectorHarmony = h;
+            }
+            catch (Exception ex) { Log.Line("water blocks: GetSector save hook failed -- " + ex.Message); }
+        }
+
+        static void UninstallGetSectorPatch()
+        {
+            if (_getSectorHarmony == null) return;
+            try { _getSectorHarmony.UnpatchAll(GetSectorHarmonyId); } catch (Exception) { }
+            _getSectorHarmony = null;
+        }
+
+        static void GetSectorPrefix(bool includeEntities)
+        {
+            if (!includeEntities) return;
+            try
+            {
+                if (_grids.Count == 0) return;
+                if (_restoreScratch == null) _restoreScratch = new List<KeyValuePair<IMyFunctionalBlock, bool>>();
+                else _restoreScratch.Clear();
+                foreach (var cache in _grids.Values)
+                {
+                    for (int i = 0; i < cache.WatchedBlocks.Count; i++)
+                    {
+                        var wb = cache.WatchedBlocks[i];
+                        if (!wb.SavedEnabled.HasValue || wb.Functional == null || wb.Functional.Closed) continue;
+                        bool current = wb.Functional.Enabled;
+                        if (current != wb.SavedEnabled.Value)
+                        {
+                            _restoreScratch.Add(new KeyValuePair<IMyFunctionalBlock, bool>(wb.Functional, current));
+                            try { wb.Functional.Enabled = wb.SavedEnabled.Value; } catch (Exception) { }
+                        }
+                    }
+                }
+            }
+            catch (Exception) { }
+        }
+
+        static Exception GetSectorFinalizer(Exception __exception)
+        {
+            try
+            {
+                if (_restoreScratch != null && _restoreScratch.Count > 0)
+                {
+                    for (int i = 0; i < _restoreScratch.Count; i++)
+                    {
+                        var kv = _restoreScratch[i];
+                        if (kv.Key != null && !kv.Key.Closed)
+                        {
+                            try { kv.Key.Enabled = kv.Value; } catch (Exception) { }
+                        }
+                    }
+                    _restoreScratch.Clear();
+                }
+            }
+            catch (Exception) { }
+            return __exception;
         }
 
 #if !TIDEWRIGHT_HEADLESS

@@ -21,6 +21,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Sandbox.Game.Entities;
 using Sandbox.Game.World;
+using Sandbox.ModAPI;
 using VRage.Voxels;
 using VRageMath;
 
@@ -381,9 +382,12 @@ namespace HopelessWater
 
         static void Report(string s) { LastReport = s; Log.Line(s); Plugin.Say(s); }
 
-        // --------------------------------------------------------------- the world's lake list
+        // --------------------------------------------------------------- the world's lake list (v0.2.28: MyAPIGateway.Utilities world storage)
 
-        static string SpecFile()
+        const string StoreName = "Tidewright.Lakes.txt";
+
+        /// <summary>Legacy loose file path (pre-v0.2.28, in the world root; deleted by MySessionSnapshot.Save).</summary>
+        static string LegacySpecFile()
         {
             var s = MySession.Static;
             return s != null && !string.IsNullOrEmpty(s.CurrentPath) ? Path.Combine(s.CurrentPath, Brand.Prefix + ".lakes") : null;
@@ -393,26 +397,84 @@ namespace HopelessWater
         {
             if (ServerSpecs != null && HopelessWorlds.Net.Client) return new List<LakeSpec>(ServerSpecs);   // 2026-10-31: the server's list
             var list = new List<LakeSpec>();
-            string f = SpecFile();
-            if (f == null || !File.Exists(f)) return list;
-            foreach (var line in File.ReadAllLines(f))
+            string[] lines = null;
+            var utilities = MyAPIGateway.Utilities;
+            // 1. World storage (v0.2.28+)
+            try
+            {
+                if (utilities != null && utilities.FileExistsInWorldStorage(StoreName, typeof(Lakes)))
+                {
+                    using (var reader = utilities.ReadFileInWorldStorage(StoreName, typeof(Lakes)))
+                        lines = reader.ReadToEnd().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                    Log.Line("lakes file: loaded from world storage");
+                }
+            }
+            catch (Exception ex) { Log.Line("lakes file: world-storage read failed -- " + ex); }
+            // 2. Recover earlier source-build storage (Pulsar recompiles change the assembly identity)
+            if (lines == null)
+            {
+                try
+                {
+                    var s = MySession.Static;
+                    lines = RecoverPreviousStorage(s == null ? null : s.CurrentPath);
+                    if (lines != null) Log.Line("lakes file: recovered earlier source-build storage in this world");
+                }
+                catch (Exception ex) { Log.Line("lakes file: source-build recovery failed -- " + ex); }
+            }
+            // 3. Legacy root file (pre-v0.2.28, deleted by MySessionSnapshot.Save)
+            if (lines == null)
+            {
+                string old = LegacySpecFile();
+                if (old != null && File.Exists(old))
+                {
+                    lines = File.ReadAllLines(old);
+                    Log.Line("lakes file: importing legacy save-folder file");
+                }
+            }
+            if (lines == null) return list;
+            foreach (var line in lines)
             {
                 if (line.Length == 0 || line[0] == '#') continue;
                 try { var sp = LakeSpec.FromLine(line.Trim()); if (sp != null) list.Add(sp); }
                 catch (Exception ex) { Log.Line("lakes file: skipped a line it could not read (" + ex.Message + "): " + line); }
+            }
+            // Migrate to world storage on first load from legacy
+            if (utilities != null && list.Count > 0)
+            {
+                try { if (!utilities.FileExistsInWorldStorage(StoreName, typeof(Lakes))) SaveSpecs(list); }
+                catch (Exception ex) { Log.Line("lakes file: legacy import could not be saved -- " + ex); }
             }
             return list;
         }
 
         static void SaveSpecs(List<LakeSpec> list)
         {
-            string f = SpecFile();
-            if (f == null) { Log.Line("lakes file: no save folder for this world -- lakes will not be remembered"); return; }
+            var utilities = MyAPIGateway.Utilities;
+            if (utilities == null || MySession.Static == null || string.IsNullOrEmpty(MySession.Static.CurrentPath))
+            { Log.Line("lakes file: world storage is unavailable -- lakes will not be remembered"); return; }
             var sb = new StringBuilder();
-            sb.AppendLine("# Hopeless Water: lakes in this world. One per line; the level is re-solved from the terrain at load.");
+            sb.AppendLine("# Tidewright: lakes in this world. One per line; the level is re-solved from the terrain at load.");
             foreach (var s in list) sb.AppendLine(s.ToLine());
-            File.WriteAllText(f, sb.ToString());
+            using (var writer = utilities.WriteFileInWorldStorage(StoreName, typeof(Lakes)))
+                writer.Write(sb.ToString());
             SpecVersion++;                                   // 2026-10-31: the players get the new list (WaterNet)
+        }
+
+        static string[] RecoverPreviousStorage(string worldPath)
+        {
+            if (string.IsNullOrEmpty(worldPath)) return null;
+            string storage = Path.Combine(worldPath, "Storage");
+            if (!Directory.Exists(storage)) return null;
+            string newest = null;
+            DateTime newestTime = DateTime.MinValue;
+            foreach (string dir in Directory.GetDirectories(storage))
+            {
+                string candidate = Path.Combine(dir, StoreName);
+                if (!File.Exists(candidate)) continue;
+                DateTime modified = File.GetLastWriteTimeUtc(candidate);
+                if (modified > newestTime) { newest = candidate; newestTime = modified; }
+            }
+            return newest == null ? null : File.ReadAllLines(newest);
         }
 
         internal static void Remember(LakeSpec spec)

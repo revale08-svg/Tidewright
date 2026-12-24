@@ -530,55 +530,16 @@ namespace HopelessWater
             Log.Line("lake ice: " + Note);
         }
 
-        /// <summary>Plugin init: the textures are made on a worker (once: kept on disk while Version stays), the variants side by side.</summary>
+        /// <summary>v0.2.28 (D5): custom lake-ice voxel material generation removed (zero custom voxel materials, zero .vx2 pollution).</summary>
         internal static void Start(string folder)
         {
             Dir = Path.Combine(folder, "Textures", "Voxels");
-            _tex = Task.Run(() =>
-            {
-                try
-                {
-                    Directory.CreateDirectory(Dir);
-                    if (File.Exists(StampPath) && AllMade()) { Note = "textures made before (" + Dir + ")"; return; }
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
-                    Parallel.For(0, Variants, v =>
-                    {
-                        byte[] cm, ng; Make(Size, v, out cm, out ng);
-                        File.WriteAllBytes(ColourPath(v), Dds(Size, cm, true, false));
-                        File.WriteAllBytes(GlossPath(v), Dds(Size, ng, false, true));
-                    });
-                    File.WriteAllText(StampPath, "Hopeless Water lake ice textures, version " + Version);
-                    Note = Variants + " materials' textures made in " + sw.Elapsed.TotalSeconds.ToString("0.0") + " s (" + Dir + ")";
-                }
-                catch (Exception ex) { Note = "textures FAILED: " + ex.Message; Log.Line("lake ice: " + ex); }
-                Log.Line("lake ice: " + Note);
-            });
+            _tex = null;
+            Note = "removed (v0.2.28)";
         }
 
-        /// <summary>Harmony prefix on MyDefinitionManager.InitVoxelMaterials: our material joins the game's before they are numbered and sent
-        /// to the renderer -- loaded by the game's own LoadVoxelMaterials from an .sbc we write.</summary>
-        internal static void BeforeInitVoxelMaterials(object __instance)
-        {
-            try
-            {
-                if (_tex == null) return;
-                if (!_tex.Wait(TimeSpan.FromSeconds(300))) { Note = "textures not ready in 300 s: not added"; Log.Line("lake ice: " + Note); return; }
-                if (!_server && !AllMade()) return;
-                var t = __instance.GetType(); const BindingFlags F = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-                var set = t.GetProperty("m_definitions", F).GetValue(__instance);
-                var byName = (System.Collections.IDictionary)set.GetType().GetField("m_voxelMaterialsByName", F).GetValue(set);
-                if (byName.Contains(Name)) return;
-                string sbc = Path.Combine(Dir, Name + ".sbc");
-                File.WriteAllText(sbc, Sbc());
-                var listType = typeof(List<>).MakeGenericType(typeof(VRage.Game.MyVoxelMaterialDefinition));
-                var list = (System.Collections.IList)Activator.CreateInstance(listType);
-                t.GetMethod("LoadVoxelMaterials", F).Invoke(__instance, new object[] { sbc, VRage.Game.MyModContext.BaseGame, list });
-                foreach (VRage.Game.MyVoxelMaterialDefinition d in list) byName[d.Id.SubtypeName] = d;
-                Note = "added to the game's voxel materials (" + list.Count + ")";
-                Log.Line("lake ice: " + Note);
-            }
-            catch (Exception ex) { Note = "not added: " + ex.Message; Log.Line("lake ice: could not add the material -- " + ex); }
-        }
+        /// <summary>v0.2.28 (D5): no-op (zero custom voxel materials registered).</summary>
+        internal static void BeforeInitVoxelMaterials(object __instance) { }
 
         static string Sbc()
         {

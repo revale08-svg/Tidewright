@@ -256,66 +256,25 @@ namespace HopelessWater
         /// Measured: the four take about 6 min on 2 cores here (BergIceCheck); a player's PC has more cores.</summary>
         internal const int WaitS = 900;
 
-        /// <summary>A dedicated server: no textures, but the SAME materials in the same order as the players' (else the voxel material
-        /// numbers differ between the server and the players).</summary>
+        /// <summary>v0.2.28 (D6): BergIce removed (eliminates 6-15 min startup stall and unused iceberg voxel materials).</summary>
         internal static void StartServer(string folder)
         {
-            Dir = Path.Combine(folder, "Textures", "Voxels"); _server = true;
-            try { Directory.CreateDirectory(Dir); } catch (Exception) { }
-            _tex = Task.FromResult(0); Note = "a server: the materials without textures";
-            Log.Line("berg ice: " + Note);
+            Dir = Path.Combine(folder, "Textures", "Voxels");
+            _server = true;
+            _tex = null;
+            Note = "removed (v0.2.28)";
         }
 
-        /// <summary>Plugin init: the textures are made on a worker (once: kept on disk while Version stays), the variants side by side.</summary>
+        /// <summary>v0.2.28 (D6): BergIce removed (0 ms startup; zero texture generation).</summary>
         internal static void Start(string folder)
         {
             Dir = Path.Combine(folder, "Textures", "Voxels");
-            _tex = Task.Run(() =>
-            {
-                try
-                {
-                    Directory.CreateDirectory(Dir);
-                    if (File.Exists(StampPath) && AllMade()) { Note = "textures made before (" + Dir + ")"; return; }
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
-                    Parallel.For(0, Variants, v =>
-                    {
-                        byte[] cm, ng; Make(Size, v, out cm, out ng);
-                        File.WriteAllBytes(ColourPath(v), LakeIce.Dds(Size, cm, true, false, true));
-                        File.WriteAllBytes(GlossPath(v), LakeIce.Dds(Size, ng, false, true, true));
-                    });
-                    File.WriteAllText(StampPath, "Hopeless Waters iceberg ice textures, version " + Version);
-                    Note = Variants + " materials' textures made in " + sw.Elapsed.TotalSeconds.ToString("0.0") + " s (" + Dir + ")";
-                }
-                catch (Exception ex) { Note = "textures FAILED: " + ex.Message; Log.Line("berg ice: " + ex); }
-                Log.Line("berg ice: " + Note);
-            });
+            _tex = null;
+            Note = "removed (v0.2.28)";
         }
 
-        /// <summary>Harmony prefix on MyDefinitionManager.InitVoxelMaterials (after LakeIce's): the four join the game's materials before they
-        /// are numbered, loaded by the game's own LoadVoxelMaterials from an .sbc we write.</summary>
-        internal static void BeforeInitVoxelMaterials(object __instance)
-        {
-            try
-            {
-                if (_tex == null) return;
-                if (!_tex.IsCompleted) Log.Line("berg ice: the game waits for the textures (first start only)");
-                if (!_tex.Wait(TimeSpan.FromSeconds(WaitS))) { Note = "textures not ready in " + WaitS + " s: not added"; Log.Line("berg ice: " + Note); return; }
-                if (!_server && !AllMade()) { Note = "textures missing: not added"; Log.Line("berg ice: " + Note); return; }
-                var t = __instance.GetType(); const BindingFlags F = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-                var set = t.GetProperty("m_definitions", F).GetValue(__instance);
-                var byName = (System.Collections.IDictionary)set.GetType().GetField("m_voxelMaterialsByName", F).GetValue(set);
-                if (byName.Contains(Names[0])) return;
-                string sbc = Path.Combine(Dir, "HopelessBergIce.sbc");
-                File.WriteAllText(sbc, Sbc());
-                var listType = typeof(List<>).MakeGenericType(typeof(VRage.Game.MyVoxelMaterialDefinition));
-                var list = (System.Collections.IList)Activator.CreateInstance(listType);
-                t.GetMethod("LoadVoxelMaterials", F).Invoke(__instance, new object[] { sbc, VRage.Game.MyModContext.BaseGame, list });
-                foreach (VRage.Game.MyVoxelMaterialDefinition d in list) byName[d.Id.SubtypeName] = d;
-                Note = "added to the game's voxel materials (" + list.Count + ")";
-                Log.Line("berg ice: " + Note);
-            }
-            catch (Exception ex) { Note = "not added: " + ex.Message; Log.Line("berg ice: could not add the materials -- " + ex); }
-        }
+        /// <summary>v0.2.28 (D6): no-op (zero iceberg voxel materials registered).</summary>
+        internal static void BeforeInitVoxelMaterials(object __instance) { }
 
         // Far3Color (the colour seen from far away): each texture's MEASURED linear mean (the 2048 px colour maps, 2026-11-07).
         static readonly string[] Far = { "0.343 0.509 0.629", "0.112 0.329 0.474", "0.099 0.131 0.145", "0.267 0.424 0.554" };

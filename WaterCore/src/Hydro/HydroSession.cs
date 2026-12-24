@@ -327,21 +327,47 @@ namespace HopelessHydro
             Join();                                                 // 0.9.1: never save a step half done
             try
             {
+                var u = MyAPIGateway.Utilities;
+                var R = Region;
+                if (u != null)
+                {
+                    if (R == null || R.PlanetId == 0)
+                    {
+                        if (u.FileExistsInWorldStorage(PersistPath.FileName, typeof(HydroSession)))
+                        {
+                            u.DeleteFileInWorldStorage(PersistPath.FileName, typeof(HydroSession));
+                            Log.Line("world saved with no water: world storage " + PersistPath.FileName + " removed");
+                        }
+                        return;
+                    }
+                    var sv = Saved.From(R, Sources);
+                    var ses = Sandbox.Game.World.MySession.Static;
+                    sv.Note = ses != null ? ses.CurrentPath : string.Empty;
+                    byte[] bytes;
+                    using (var ms = new System.IO.MemoryStream())
+                    {
+                        sv.Write(ms);
+                        bytes = ms.ToArray();
+                    }
+                    using (var bw = u.WriteBinaryFileInWorldStorage(PersistPath.FileName, typeof(HydroSession)))
+                        bw.Write(bytes);
+                    Log.Line("world saved: the water went to world storage " + PersistPath.FileName + " (" + bytes.Length + " bytes) -- " + Ledger() + ", " + Sources.Count + " source(s)");
+                    return;
+                }
                 string f = WorldFile();
                 if (f == null) return;
-                var R = Region;
                 if (R == null || R.PlanetId == 0)
                 {
                     if (System.IO.File.Exists(f)) { System.IO.File.Delete(f); Log.Line("world saved with no water: " + f + " removed"); }
                     return;
                 }
-                var sv = Saved.From(R, Sources);
-                sv.Note = Sandbox.Game.World.MySession.Static.CurrentPath;
+                var svFallback = Saved.From(R, Sources);
+                svFallback.Note = Sandbox.Game.World.MySession.Static.CurrentPath;
                 string tmp = f + ".writing";
-                using (var fs = System.IO.File.Create(tmp)) sv.Write(fs);
+                using (var fs = System.IO.File.Create(tmp)) svFallback.Write(fs);
                 if (System.IO.File.Exists(f)) System.IO.File.Delete(f);
                 System.IO.File.Move(tmp, f);
-                Log.Line("world saved: the water went to " + f + " (" + new System.IO.FileInfo(f).Length + " bytes) for " + sv.Note + " -- " + Ledger() + ", " + Sources.Count + " source(s)");
+                Log.Line("world saved: the water went to " + f + " (" + new System.IO.FileInfo(f).Length + " bytes) for " + svFallback.Note + " -- " + Ledger() + ", " + Sources.Count + " source(s)");
             }
             catch (Exception ex) { Log.Line("saving the water threw: " + ex); Plugin.Say("the water could not be saved -- see the log"); }
         }
@@ -349,45 +375,47 @@ namespace HopelessHydro
         static void Restore()
         {
             var ses0 = Sandbox.Game.World.MySession.Static;
-            string save = ses0 != null ? ses0.CurrentPath : null; bool legacy;
-            string f = PersistPath.ToRead(save, Log.Folder, out legacy);
-            if (f == null) { Log.Line("no saved water for this world (looked in " + (PersistPath.InWorld(save) ?? "no save folder") + " and the old place " + (PersistPath.Legacy(save, Log.Folder) ?? "-") + ")"); return; }
-            if (legacy)
-            {   // 2026-10-31: an older build kept it in the plugin's folder: into the save folder now, so a copy of the world keeps it
-                try { string moved = PersistPath.Migrate(f, save); Log.Line("saved water: found at the old place " + f + "; copied into the world's save folder: " + moved + " (the old file is left alone)"); }
-                catch (Exception ex) { Log.Line("saved water: could not copy " + f + " into the save folder (" + ex.Message + ") -- read from the old place; the next save writes it there"); }
-            }
-            else Log.Line("saved water: in the world's save folder (" + f + ")");
-            Saved sv; string err;
-            using (var fs = System.IO.File.OpenRead(f)) sv = Saved.Read(fs, out err);
-            if (sv == null) { Log.Line("saved water NOT restored: " + err + " (" + f + ")"); Plugin.Say("the saved water could not be read -- see the log"); return; }
-            VRage.ModAPI.IMyEntity e;
-            if (!MyAPIGateway.Entities.TryGetEntityById(sv.PlanetId, out e) || !(e is Sandbox.Game.Entities.MyPlanet)) { Log.Line("saved water NOT restored: its planet " + sv.PlanetId + " is not in this world"); return; }
-            // 0.12.1: water saved before this world's rivers were cut (GaianProphesy writes <save>\GaianProphesy\<planet>.rivers
-            // when it cuts them) lies where the old rivers ran, over ground that is no longer there: the region is hydrated
-            // anew, as for a world loaded the first time
-            try
+            string save = ses0 != null ? ses0.CurrentPath : null;
+            Saved sv = null;
+            string err = null;
+            string sourceDesc = null;
+            var u = MyAPIGateway.Utilities;
+            if (u != null && u.FileExistsInWorldStorage(PersistPath.FileName, typeof(HydroSession)))
             {
-                var gen = ((Sandbox.Game.Entities.MyPlanet)e).Generator;
-                var ses = Sandbox.Game.World.MySession.Static;
-                if (gen != null && ses != null && !string.IsNullOrEmpty(ses.CurrentPath))
+                sourceDesc = "world storage " + PersistPath.FileName;
+                using (var br = u.ReadBinaryFileInWorldStorage(PersistPath.FileName, typeof(HydroSession)))
+                    sv = Saved.Read(br.BaseStream, out err);
+            }
+            else
+            {
+                bool legacy;
+                string f = PersistPath.ToRead(save, Log.Folder, out legacy);
+                if (f == null) { Log.Line("no saved water for this world"); return; }
+                sourceDesc = f;
+                byte[] legacyBytes = System.IO.File.ReadAllBytes(f);
+                using (var ms = new System.IO.MemoryStream(legacyBytes))
+                    sv = Saved.Read(ms, out err);
+                if (sv != null && u != null)
                 {
-                    string riv = System.IO.Path.Combine(System.IO.Path.Combine(ses.CurrentPath, "GaianProphesy"), gen.Id.SubtypeName + ".rivers");
-                    if (System.IO.File.Exists(riv) && System.IO.File.GetLastWriteTimeUtc(riv) > System.IO.File.GetLastWriteTimeUtc(f))
+                    try
                     {
-                        Log.Line("saved water NOT restored: it was saved (" + System.IO.File.GetLastWriteTimeUtc(f).ToString("u") + ") before this world's rivers were cut (" + riv + ", " + System.IO.File.GetLastWriteTimeUtc(riv).ToString("u") + ") -- the region is hydrated anew");
-                        return;
+                        using (var bw = u.WriteBinaryFileInWorldStorage(PersistPath.FileName, typeof(HydroSession)))
+                            bw.Write(legacyBytes);
+                        Log.Line("saved water: imported legacy " + f + " into world storage " + PersistPath.FileName);
                     }
+                    catch (Exception ex) { Log.Line("saved water: legacy import into world storage failed (" + ex.Message + ")"); }
                 }
             }
-            catch (Exception ex) { Log.Line("saved water: could not compare it with the world's rivers (" + ex.Message + ") -- restored as it is"); }
+            if (sv == null) { Log.Line("saved water NOT restored: " + err + " (" + sourceDesc + ")"); Plugin.Say("the saved water could not be read -- see the log"); return; }
+            VRage.ModAPI.IMyEntity e;
+            if (!MyAPIGateway.Entities.TryGetEntityById(sv.PlanetId, out e) || !(e is Sandbox.Game.Entities.MyPlanet)) { Log.Line("saved water NOT restored: its planet " + sv.PlanetId + " is not in this world"); return; }
             var R = new Region((Sandbox.Game.Entities.MyPlanet)e, sv.Anchor, sv.N, sv.Dx);   // the size it was saved at
             string bad = sv.Into(R);
             if (bad != null) { Log.Line("saved water NOT restored: " + bad); return; }
             Region = R;
             R.Watch();
             foreach (var s in sv.Sources) { Sources.Add(s); if (s.Id >= _nextSource) _nextSource = s.Id + 1; }
-            Log.Line("saved water restored from " + f + ": " + Ledger() + ", " + Sources.Count + " source(s); its ground is read again tile by tile, and each column's water waits until its ground is read");
+            Log.Line("saved water restored from " + sourceDesc + ": " + Ledger() + ", " + Sources.Count + " source(s); its ground is read again tile by tile, and each column's water waits until its ground is read");
         }
 
         // ------------------------------------------------------------------ filling a hollow (0.4.0)

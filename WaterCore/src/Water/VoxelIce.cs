@@ -35,7 +35,7 @@ namespace HopelessWater
 {
     internal static class VoxelIce
     {
-        internal static bool Off;                                  // defaults on
+        internal static bool Off = true;                           // v0.2.28 (D5): inactive voxel ice-freezing mechanic removed to prevent .vx2 save pollution
         internal const int Win = 16;                               // a window's edge, voxels (m)
         internal const double NearRadius = 160, MinThick = 3.0, Falloff = 2.0, Margin = 0.75, CharMargin = 1.5, BudgetMs = 3, ParkSeconds = 7200;
         internal const string MaterialName = "Ice";
@@ -103,17 +103,8 @@ namespace HopelessWater
         internal static long Placed, Melted, Broken, WindowsIced, WindowsMelted; internal static string Fault, Note = "not run";
         internal static double LastMs;
 
-        /// <summary>Is the voxel ice running here (single player, the Ice material found, no fault)?</summary>
-        internal static bool Active
-        {
-            get
-            {
-                if (Off || Fault != null || SeaIce.Off || !Host.InSession) return false;
-                // 2026-10-29 (owner, the Torch test: "synced voxel ice"): on in multiplayer too -- the server and every player lay the same ice
-                // from the same rules; the server's decisions (breaks, holes, the clock) come by message (WaterNet)
-                return true;
-            }
-        }
+        /// <summary>v0.2.28 (D5): voxel ice-freezing removed; always false (zero .vx2 writes).</summary>
+        internal static bool Active { get { return false; } }
 
         internal static void Clear() { _job = null; _jobs.Clear(); _msPerVoxel = FirstMsPerVoxel; _slabMs = 1; _beginMs = 0.5; IceShape.ClearSlabs(); _seen.Clear(); _planets.Clear(); var gh = Host as GameHost; if (gh != null) gh.Clear(); _iceIdx = -1; _parked.Clear(); _todo.Clear(); _todoKeys.Clear(); _dist.Clear(); _relay.Clear(); Change ch; while (_changes.TryDequeue(out ch)) { } _holesRead = false; Version++; Note = "cleared"; }
 
@@ -145,8 +136,14 @@ namespace HopelessWater
             return false;
         }
 
-        /// <summary>Game thread, every update.</summary>
+        /// <summary>Game thread, every update (v0.2.28 D5: no-op, voxel ice-freezing removed).</summary>
         internal static void Update(double now)
+        {
+            Note = "removed (v0.2.28)";
+            LastMs = 0;
+        }
+
+        static void _UnusedLegacyUpdate(double now)
         {
             if (!Active) { Note = Off ? "off" : Fault != null ? "FAULT: " + Fault : "no ice"; return; }
             var sw = System.Diagnostics.Stopwatch.StartNew(); _now = now;

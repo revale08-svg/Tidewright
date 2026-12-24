@@ -39,6 +39,21 @@ namespace HopelessWorlds
             }
             catch (Exception) { return null; }
         }
+
+        /// <summary>Read NetRequest starting from offset (for token-prefixed messages).</summary>
+        internal static NetRequest Read(byte[] b, int offset)
+        {
+            if (b == null || offset < 0 || offset >= b.Length) return null;
+            try
+            {
+                var r = new BinaryReader(new MemoryStream(b, offset, b.Length - offset));
+                var q = new NetRequest { Text = r.ReadString() };
+                q.Pos = new Vector3D(r.ReadDouble(), r.ReadDouble(), r.ReadDouble());
+                q.Aim = new Vector3D(r.ReadDouble(), r.ReadDouble(), r.ReadDouble());
+                return q;
+            }
+            catch (Exception) { return null; }
+        }
     }
 
     internal static class NetRelay
@@ -105,6 +120,13 @@ namespace HopelessWorlds
             try { return new BinaryReader(new MemoryStream(b, 1, b.Length - 1)).ReadString(); } catch (Exception) { return null; }
         }
 
+        /// <summary>Read text starting from offset (for token-prefixed messages).</summary>
+        internal static string ReadText(byte[] b, int offset)
+        {
+            if (b == null || offset < 0 || offset >= b.Length) return null;
+            try { return new BinaryReader(new MemoryStream(b, offset, b.Length - offset)).ReadString(); } catch (Exception) { return null; }
+        }
+
         internal static byte[] LinesBytes(byte kind, IList<string> lines)
         {
             var ms = new MemoryStream(); var w = new BinaryWriter(ms); w.Write(kind); w.Write(lines.Count); foreach (var s in lines) w.Write(s ?? ""); w.Flush(); return ms.ToArray();
@@ -114,6 +136,19 @@ namespace HopelessWorlds
             try
             {
                 var r = new BinaryReader(new MemoryStream(b, 1, b.Length - 1)); int n = r.ReadInt32();
+                if (n < 0 || n > 100000) return null;
+                var l = new List<string>(n); for (int i = 0; i < n; i++) l.Add(r.ReadString()); return l;
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>Read lines starting from offset (for token-prefixed messages).</summary>
+        internal static List<string> ReadLines(byte[] b, int offset)
+        {
+            if (b == null || offset < 0 || offset >= b.Length) return null;
+            try
+            {
+                var r = new BinaryReader(new MemoryStream(b, offset, b.Length - offset)); int n = r.ReadInt32();
                 if (n < 0 || n > 100000) return null;
                 var l = new List<string>(n); for (int i = 0; i < n; i++) l.Add(r.ReadString()); return l;
             }

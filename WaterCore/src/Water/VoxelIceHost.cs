@@ -71,17 +71,7 @@ namespace HopelessWater
         public override void Read(MyStorageData d, Vector3I min, Vector3I max) { Planet.Storage.ReadRange(d, MyStorageDataTypeFlags.ContentAndMaterial, 0, min, max); }
         public override void Write(MyStorageData d, Vector3I min, Vector3I max)
         {
-            System.Threading.Interlocked.Increment(ref _activeWrites);
-            _writing = true;                                       // our own: not a hole (Changed)
-            try
-            {
-                Planet.Storage.WriteRange(d, MyStorageDataTypeFlags.ContentAndMaterial, min, max, false, false);
-                Planet.Storage.NotifyChanged(min, max, MyStorageDataTypeFlags.ContentAndMaterial);
-                var corner = Planet.PositionLeftBottomCorner;
-                var box = new BoundingBoxD(corner + (Vector3D)min, corner + (Vector3D)(max + 1));
-                Sandbox.Engine.Voxels.MyVoxelGenerator.NotifyVoxelChanged(MyVoxelBase.OperationType.Fill, Planet, ref box);
-            }
-            finally { _writing = false; System.Threading.Interlocked.Decrement(ref _activeWrites); }
+            // v0.2.28 (D5): inactive voxel ice-freezing removed; never write custom voxels into player .vx2 saves.
         }
     }
 

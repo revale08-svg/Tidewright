@@ -12,7 +12,7 @@ namespace HopelessWater
         /// <summary>"HopelessWater" â€” internal prefix for world saves, materials, and runtime model names.</summary>
         internal const string Prefix = "HopelessWater";
         internal const string ChatName = "Tidewright";
-        internal const string ProductVersion = "0.2.17";
+        internal const string ProductVersion = "0.2.28";
 
         /// <summary>"/water".</summary>
         internal const string Command = "/water";

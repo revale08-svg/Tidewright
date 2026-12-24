@@ -123,10 +123,13 @@ namespace HopelessWorlds
             if (!string.IsNullOrEmpty(ConfigPathOverride)) return ConfigPathOverride;
             if (!string.IsNullOrEmpty(Net.HostFolder))
                 return Path.Combine(Net.HostFolder, "Tidewright_Config.xml");
-            string app = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-            if (string.IsNullOrEmpty(app))
-                return Path.Combine(AppDomain.CurrentDomain.BaseDirectory ?? ".", "Tidewright_Config.xml");
-            return Path.Combine(app, "SpaceEngineers", "Tidewright", "config.xml");
+            string root = null;
+            try { root = VRage.FileSystem.MyFileSystem.UserDataPath; } catch (Exception) { }
+            if (string.IsNullOrEmpty(root))
+                root = AppDomain.CurrentDomain.BaseDirectory;
+            if (string.IsNullOrEmpty(root))
+                return Path.Combine(".", "Tidewright", "config.xml");
+            return Path.Combine(root, "Tidewright", "config.xml");
         }
 
         internal static void ResetDefaults()

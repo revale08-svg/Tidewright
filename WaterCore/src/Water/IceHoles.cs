@@ -117,38 +117,12 @@ namespace HopelessWater
 
         internal static void Load(string file)
         {
-            if (!HopelessWorlds.Net.Authority) { Clear(); Note = "a player's plugin: the server's holes (none yet)"; return; }   // the server's file only
+            // v0.2.28 (D5): voxel ice-freezing removed; zero .iceholes disk I/O.
             Clear();
-            if (file == null || !File.Exists(file)) { Note = "no holes kept in this world"; return; }
-            int n = 0, bad = 0;
-            foreach (var line in File.ReadAllLines(file))
-            {
-                if (line.Length == 0 || line[0] == '#') continue;
-                var f = line.Split(' ');
-                try
-                {
-                    var ci = System.Globalization.CultureInfo.InvariantCulture;
-                    long k = long.Parse(f[0], ci); var h = new Hole { Opened = double.Parse(f[1], ci), Mean = double.Parse(f[2], ci), Lat = double.Parse(f[3], ci), Tf = double.Parse(f[4], ci) };
-                    if (f.Length >= 8) h.At = new Vector3D(double.Parse(f[5], ci), double.Parse(f[6], ci), double.Parse(f[7], ci));
-                    lock (_holes) _holes[k] = h; n++;
-                }
-                catch (Exception) { bad++; }
-            }
-            Note = n + " hole(s) read from the world" + (bad > 0 ? " (" + bad + " lines not read)" : "");
-            Log.Line("ice holes: " + Note);
+            Note = "removed (v0.2.28)";
         }
 
-        /// <summary>Game thread, every update: the file written a few seconds after the last change.</summary>
-        internal static void Tick(string file, double now)
-        {
-            if (!HopelessWorlds.Net.Authority) return;
-            if (!_dirty) { _dirtyAt = now; return; }
-            if (now - _dirtyAt < 5 || file == null) return;
-            var sb = new StringBuilder("# Hopeless Water: holes in the lake ice refreezing (key, game seconds opened, air mean C, latitude rad, freezing C)\n");
-            var ci = System.Globalization.CultureInfo.InvariantCulture;
-            lock (_holes) { foreach (var kv in _holes) sb.Append(kv.Key.ToString(ci)).Append(' ').Append(kv.Value.Opened.ToString("R", ci)).Append(' ').Append(kv.Value.Mean.ToString("R", ci)).Append(' ').Append(kv.Value.Lat.ToString("R", ci)).Append(' ').Append(kv.Value.Tf.ToString("R", ci)).Append(' ').Append(kv.Value.At.X.ToString("R", ci)).Append(' ').Append(kv.Value.At.Y.ToString("R", ci)).Append(' ').Append(kv.Value.At.Z.ToString("R", ci)).Append('\n'); _dirty = false; }
-            try { File.WriteAllText(file, sb.ToString()); } catch (Exception ex) { Log.Line("ice holes: could not write " + file + " -- " + ex.Message); }
-            _dirtyAt = now;
-        }
+        /// <summary>v0.2.28 (D5): voxel ice-freezing removed; zero .iceholes disk I/O.</summary>
+        internal static void Tick(string file, double now) { }
     }
 }

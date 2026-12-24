@@ -1,10 +1,16 @@
 // Toggleable suppressor for Jakaria Water Mod (workshop 2200451495) C# scripts.
 // Data/WaterConfig.xml and planet SBC stay loaded; OceanConfig.AdoptWorkshopRadii() still reads radii.
+//
+// Viktor #531 Non-blocking Note: On multiplayer clients, we DON'T suppress Water Mod scripts at load time
+// because LoadScripts runs BEFORE the network Hello/token exchange. If the server doesn't have Tidewright,
+// the client needs Water Mod to work. If the server DOES have Tidewright, the server's authoritative water
+// state takes precedence regardless of local Water Mod scripts. Net.ServerConfirmed gates client sim.
 using System;
 using System.IO;
 using System.Reflection;
 using System.Xml;
 using HarmonyLib;
+using Sandbox.ModAPI;
 using VRage.Game;
 
 namespace HopelessWorlds
@@ -27,13 +33,42 @@ namespace HopelessWorlds
         }
         static Harmony _harmony;
         static bool _loggedSkip;
+        static bool _loggedMpDefer;
 
+        /// <summary>Check if we should suppress Water Mod scripts. Returns false for MP clients because
+        /// LoadScripts runs before Hello exchange and we don't know if the server has Tidewright yet.</summary>
         internal static bool ShouldSuppressMod(bool enabled, bool isBaseGame, ulong publishedFileId, string modId)
         {
             if (!enabled || isBaseGame) return false;
+            // Viktor #531: On multiplayer client, DON'T suppress at load time — LoadScripts runs before Hello.
+            // If server has Tidewright, Net.ServerConfirmed gates the client sim anyway.
+            // If server lacks Tidewright, Water Mod scripts must remain active.
+            if (IsMultiplayerClient())
+            {
+                if (!_loggedMpDefer)
+                {
+                    _loggedMpDefer = true;
+                    WLog.Line("watermod: multiplayer client detected — NOT suppressing Water Mod scripts at load time (server confirmation pending)");
+                }
+                return false;
+            }
             if (publishedFileId == WaterModPublishedId) return true;
             return !string.IsNullOrEmpty(modId)
                 && string.Equals(modId, WaterModFile, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>Check if we're a multiplayer client (not host/server). Called at load time before Hello.</summary>
+        static bool IsMultiplayerClient()
+        {
+            try
+            {
+                var mp = MyAPIGateway.Multiplayer;
+                if (mp == null) return false;  // SP or not ready
+                if (!mp.MultiplayerActive) return false;  // SP
+                if (mp.IsServer) return false;  // We're the server/host
+                return true;  // We're a client
+            }
+            catch (Exception) { return false; }
         }
 
         internal static string ConfigPath() { return TidewrightConfig.ConfigPath(); }
@@ -46,6 +81,7 @@ namespace HopelessWorlds
         {
             Load();
             if (!File.Exists(ConfigPath())) Save();
+            _loggedMpDefer = false;
             Install();
         }
 
@@ -58,6 +94,7 @@ namespace HopelessWorlds
             catch (Exception) { }
             _harmony = null;
             _loggedSkip = false;
+            _loggedMpDefer = false;
         }
 
         static void Install()
@@ -90,7 +127,7 @@ namespace HopelessWorlds
                 }
                 if (_harmony == null) _harmony = new Harmony(HarmonyId);
                 _harmony.Patch(target, new HarmonyMethod(typeof(WaterModSuppressor), "LoadScriptsPrefix"));
-                WLog.Line("watermod: script suppressor armed (2200451495=" + (SuppressWaterModScripts ? "suppressed" : "allowed") + ")");
+                WLog.Line("watermod: script suppressor armed (2200451495=" + (SuppressWaterModScripts ? "suppressed" : "allowed") + "; MP client defers to server confirmation)");
             }
             catch (Exception ex)
             {

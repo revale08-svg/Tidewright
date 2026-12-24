@@ -149,8 +149,8 @@ namespace HopelessWater
             if (server) Log.Line("2026-10-29 (Torch): a DEDICATED SERVER -- nothing drawn or played; the water's tiles, buoyancy, voxel ice, frozen-in grids and the players' messages run here");
             try
             {
-                if (server) { LakeIce.StartServer(Log.Folder); BergIce.StartServer(Log.Folder); }       // the same materials as the players', no textures
-                else
+                // v0.2.28 (D5/D6): inactive voxel ice-freezing and BergIce removed (zero custom voxel materials, zero startup texture stall)
+                if (!server)
                 {
                     try { InitLooks(); } catch (Exception ex) { Log.Line("init: the textures and sounds threw -- " + ex.Message); }   // (a throw here no longer stops the patches)
                 }
@@ -158,13 +158,7 @@ namespace HopelessWater
                 if (!server && !RenderBridge.TryInit(_harmony)) Log.Line("render bridge: waiting for the renderer (" + RenderBridge.Missing + ")");
                 // The water shader is parked (see 0.4.0): the lakes are drawn with the glass look.
                 Swim.TryInit(_harmony);
-                try
-                {   // 2026-10-28: the lake ice joins the game's voxel materials before they are numbered
-                    var ivm = HarmonyLib.AccessTools.Method(typeof(Sandbox.Definitions.MyDefinitionManager), "InitVoxelMaterials");
-                    if (ivm != null) { _harmony.Patch(ivm, new HarmonyLib.HarmonyMethod(typeof(LakeIce), "BeforeInitVoxelMaterials")); _harmony.Patch(ivm, new HarmonyLib.HarmonyMethod(typeof(BergIce), "BeforeInitVoxelMaterials")); }   // 2026-11-07: the berg ice after the lake ice (same order on the server)
-                    else Log.Line("lake ice: InitVoxelMaterials not found -- the game's Ice is used");
-                }
-                catch (Exception ex) { Log.Line("lake ice: patch failed -- " + ex.Message); }
+                // v0.2.28 (D5/D6): InitVoxelMaterials hook removed along with LakeIce/BergIce custom voxel materials
                 if (!server) { RainSurface.TryInit(_harmony); InitUnderwaterAudio(_harmony); InitHud(_harmony); }
                 GridBuoyancy.OnNearNonGridEntity = EntityWaterPhysics.TrackNearEntity;
                 // 0.7.0: the moving surface's pixels are the shared Hopeless Worlds shader, installed from the first Update, when every
@@ -184,8 +178,7 @@ namespace HopelessWater
         static void InitLooks()
         {
             WaterMaterials.WriteTextures(Log.Folder);
-            LakeIce.Start(Log.Folder);                        // 2026-10-28: our own lake ice voxel material (made on a worker)
-            BergIce.Start(Log.Folder);                        // 2026-11-07: the iceberg ice materials (made on a worker, once)
+            // v0.2.28 (D5/D6): LakeIce & BergIce background texture generators removed
             Revale.WaterVisuals.VisualSupport.WriteFoam(Log.Folder);
             HopelessWorlds.Look.WriteFoam(Log.Folder); HopelessWorlds.Look.WriteMethane(Log.Folder); HopelessWorlds.Look.WriteDetail(Log.Folder);   // the shared look's textures
             Revale.WaterAudio.WaterAudio.Prepare();
@@ -327,14 +320,18 @@ namespace HopelessWater
                 WaterBody.Refresh();
                 HopelessWorlds.FrameProbe.Add("water body refresh", tq, aq);
                 aq = HopelessWorlds.FrameProbe.Alloc(); tq = HopelessWorlds.FrameProbe.Now();
-                AeroWater.Tick();
-                GridBuoyancy.Tick();                                 // 2026-10-24 grids float and feel the water's drag
-                HopelessWorlds.FrameProbe.Add("grid buoyancy", tq, aq);
-                aq = HopelessWorlds.FrameProbe.Alloc(); tq = HopelessWorlds.FrameProbe.Now();
-                WaterBlockGameplay.Tick(s);
-                EntityWaterPhysics.Tick(s);
-                if (s != null && s.Ready) TickGroan(s.ElapsedPlayTime.TotalSeconds);
-                HopelessWorlds.FrameProbe.Add("water gameplay", tq, aq);
+                // Viktor #531: Gate client-only gameplay until server confirmed (SP/host always confirmed)
+                if (HopelessWorlds.Net.ServerConfirmed)
+                {
+                    AeroWater.Tick();
+                    GridBuoyancy.Tick();                                 // 2026-10-24 grids float and feel the water's drag
+                    HopelessWorlds.FrameProbe.Add("grid buoyancy", tq, aq);
+                    aq = HopelessWorlds.FrameProbe.Alloc(); tq = HopelessWorlds.FrameProbe.Now();
+                    WaterBlockGameplay.Tick(s);
+                    EntityWaterPhysics.Tick(s);
+                    if (s != null && s.Ready) TickGroan(s.ElapsedPlayTime.TotalSeconds);
+                    HopelessWorlds.FrameProbe.Add("water gameplay", tq, aq);
+                }
                 WaterNet.Tick(s);                                    // 2026-10-29: the server's messages (clock, holes, breaks)
                 long tb = HopelessWorlds.FrameProbe.Now(); BergSpawner.Update(); HopelessWorlds.FrameProbe.Add("icebergs", tb);   // 2026-11-07: Cosmos's icebergs
                 AudioTick();

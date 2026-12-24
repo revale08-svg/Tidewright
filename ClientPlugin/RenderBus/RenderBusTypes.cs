@@ -194,7 +194,7 @@ namespace RevRenderBus
     {
         public const string AppDomainKey = "Rev.RenderBus/1";
         public const int Version = 1;
-        public const string PackageVersion = "0.4.0";
+        public const string PackageVersion = "0.4.1";
         public const int StageCount = 11;
     }
 

@@ -21,6 +21,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using Sandbox.Game.Entities;
+using Sandbox.ModAPI;
 using VRage.Game.ModAPI;
 
 namespace HopelessWorlds
@@ -46,10 +47,15 @@ namespace HopelessWorlds
         }
 
         readonly string _what;                                          // the plugin, for the log
+        readonly string _storeName;                                     // v0.2.28: separate per Water vs Hydro
         readonly HashSet<long> _ours = new HashSet<long>(), _released = new HashSet<long>();
-        bool _dirty; double _dirtyAt; string _file; bool _read;
+        bool _dirty; double _dirtyAt; bool _read;
         internal long Frozen, Thawed, Released, Failed;
-        internal FrozenGrids(string what) { _what = what; }
+        internal FrozenGrids(string what)
+        {
+            _what = what;
+            _storeName = "Tidewright." + (what != null && what.IndexOf("Hydro", StringComparison.OrdinalIgnoreCase) >= 0 ? "Hydro" : "Water") + "FrozenGrids.txt";
+        }
         internal int Count { get { return _ours.Count; } }
         internal bool Ours(long id) { return _ours.Contains(id); }
         internal bool WasReleased(long id) { return _released.Contains(id); }
@@ -121,35 +127,115 @@ namespace HopelessWorlds
             return "frozen-in grids: " + _ours.Count + " held static (" + Frozen + " frozen in, " + Thawed + " let go, " + Released + " released by the player" + (Failed > 0 ? ", " + Failed + " FAILED" : "") + ")";
         }
 
-        // ------------------------------------------------------------------ the world's file
+        // ------------------------------------------------------------------ the world's file (v0.2.28: MyAPIGateway.Utilities world storage, separate per Water vs Hydro)
 
         /// <summary>Game thread, every second: read once a world, written a few seconds after a change.</summary>
         internal void Tick(string worldFolder, double now)
         {
             if (!Net.Authority) return;                                     // the server's file, not a player's
-            string file = string.IsNullOrEmpty(worldFolder) ? null : Path.Combine(worldFolder, WLog.Prefix + ".frozengrids");
-            if (!_read || file != _file) { _file = file; _read = true; Load(file); }
+            if (!_read) { _read = true; Load(worldFolder); }
             if (!_dirty) { _dirtyAt = now; return; }
-            if (now - _dirtyAt < 5 || file == null) return;
-            var sb = new StringBuilder("# " + WLog.Prefix + ": grids it made static because they froze into the ice (entity id; R: released by the player)\n");
-            foreach (var id in _ours) sb.Append(id).Append('\n');
-            foreach (var id in _released) sb.Append('R').Append(id).Append('\n');
-            try { File.WriteAllText(file, sb.ToString()); _dirty = false; } catch (Exception ex) { WLog.Line(_what + " frozen grids: could not write " + file + " -- " + ex.Message); }
+            if (now - _dirtyAt < 5) return;
+            Save();
             _dirtyAt = now;
         }
 
-        void Load(string file)
+        void Load(string worldFolder)
         {
             _ours.Clear(); _released.Clear();
-            if (file == null || !File.Exists(file)) return;
-            foreach (var line in File.ReadAllLines(file))
+            string[] lines = null;
+            var utilities = MyAPIGateway.Utilities;
+            // 1. World storage (v0.2.28+)
+            try
+            {
+                if (utilities != null && utilities.FileExistsInWorldStorage(_storeName, typeof(FrozenGrids)))
+                {
+                    using (var reader = utilities.ReadFileInWorldStorage(_storeName, typeof(FrozenGrids)))
+                        lines = reader.ReadToEnd().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                    WLog.Line(_what + " frozen grids: loaded from world storage (" + _storeName + ")");
+                }
+            }
+            catch (Exception ex) { WLog.Line(_what + " frozen grids: world-storage read failed -- " + ex); }
+            // 2. Recover earlier source-build storage (Pulsar recompiles change the assembly identity)
+            if (lines == null)
+            {
+                try
+                {
+                    lines = RecoverPreviousStorage(worldFolder);
+                    if (lines != null) WLog.Line(_what + " frozen grids: recovered earlier source-build storage in this world");
+                }
+                catch (Exception ex) { WLog.Line(_what + " frozen grids: source-build recovery failed -- " + ex); }
+            }
+            // 3. Legacy root file (pre-v0.2.28, written to world root as WLog.Prefix + ".frozengrids")
+            if (lines == null && !string.IsNullOrEmpty(worldFolder))
+            {
+                // Both Water and Hydro previously collided on WLog.Prefix + ".frozengrids" in the world root.
+                string legacy = Path.Combine(worldFolder, WLog.Prefix + ".frozengrids");
+                if (File.Exists(legacy))
+                {
+                    lines = File.ReadAllLines(legacy);
+                    WLog.Line(_what + " frozen grids: importing legacy save-folder file " + legacy);
+                }
+            }
+            if (lines == null) return;
+            ParseLines(lines);
+            // Migrate to world storage on first load from legacy
+            if (utilities != null)
+            {
+                try
+                {
+                    if (!utilities.FileExistsInWorldStorage(_storeName, typeof(FrozenGrids))) { _dirty = true; Save(); }
+                }
+                catch (Exception ex) { WLog.Line(_what + " frozen grids: legacy import could not be saved -- " + ex); }
+            }
+        }
+
+        void ParseLines(string[] lines)
+        {
+            foreach (var line in lines)
             {
                 if (line.Length == 0 || line[0] == '#') continue;
                 long id;
                 if (line[0] == 'R') { if (long.TryParse(line.Substring(1), out id)) _released.Add(id); }
                 else if (long.TryParse(line, out id)) _ours.Add(id);
             }
-            WLog.Line(_what + " frozen grids: " + _ours.Count + " held static, " + _released.Count + " released, read from " + file);
+            WLog.Line(_what + " frozen grids: " + _ours.Count + " held static, " + _released.Count + " released");
+        }
+
+        string[] RecoverPreviousStorage(string worldFolder)
+        {
+            if (string.IsNullOrEmpty(worldFolder)) return null;
+            string storage = Path.Combine(worldFolder, "Storage");
+            if (!Directory.Exists(storage)) return null;
+            string newest = null;
+            DateTime newestTime = DateTime.MinValue;
+            foreach (string dir in Directory.GetDirectories(storage))
+            {
+                string candidate = Path.Combine(dir, _storeName);
+                if (!File.Exists(candidate)) continue;
+                DateTime modified = File.GetLastWriteTimeUtc(candidate);
+                if (modified > newestTime) { newest = candidate; newestTime = modified; }
+            }
+            return newest == null ? null : File.ReadAllLines(newest);
+        }
+
+        void Save()
+        {
+            var sb = new StringBuilder("# Tidewright: grids it made static because they froze into the ice (entity id; R: released by the player)\n");
+            foreach (var id in _ours) sb.Append(id).Append('\n');
+            foreach (var id in _released) sb.Append('R').Append(id).Append('\n');
+            try
+            {
+                var utilities = MyAPIGateway.Utilities;
+                if (utilities != null)
+                {
+                    using (var writer = utilities.WriteFileInWorldStorage(_storeName, typeof(FrozenGrids)))
+                        writer.Write(sb.ToString());
+                    _dirty = false;
+                    return;
+                }
+            }
+            catch (Exception ex) { WLog.Line(_what + " frozen grids: world-storage write failed -- " + ex.Message); }
         }
     }
 }
