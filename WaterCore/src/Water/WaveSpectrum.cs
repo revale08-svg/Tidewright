@@ -379,15 +379,19 @@ namespace HopelessWater
             double swellGate = fetch01 * fetch01 * (3 - 2 * fetch01);
             double swellWind = Math.Min(1.5, Math.Sqrt(u10 / LandWind));
             double swellM0 = 0;
+            // 2026-12-26 THE OPEN SEA'S TWO SWELLS (over 20 to 60 km of fetch) are held to a hint. Each is one wavelength with a sharp crest, and
+            // crossing at 58 degrees they ruled the ocean into diamonds that repeated to the horizon. The Fourier sea carries these lengths
+            // itself, in every direction; lakes and bays, which it leaves flat at this scale, keep theirs.
+            double open = Math.Max(0, Math.Min(1, (fetch - 20000.0) / 40000.0)); open = open * open * (3 - 2 * open);
             for (int j = 0; j < SwellBins; j++)
             {
                 int i = WindBins + j;
                 double lambda = j == 0 ? 18.0 : 10.5;
-                double a = (j == 0 ? 0.20 : 0.10) * swellGate * swellWind;
+                double a = (j == 0 ? 0.20 - 0.125 * open : 0.10 - 0.082 * open) * swellGate * swellWind;
                 double k = 2 * Math.PI / lambda, w = Math.Sqrt(g * k);
                 // A distant swell and an oblique secondary train cross the
                 // locally wind-raised sea instead of forming parallel rows.
-                double angle = windAngle + (j == 0 ? -0.24 : 0.78);
+                double angle = windAngle + (j == 0 ? -0.24 : 0.78 - 0.36 * open);
                 s.Omega[i] = w; s.K[i] = k; s.Amp[i] = a; s.Lambda[i] = lambda;
                 s.Kx[i] = k * Math.Cos(angle); s.Ky[i] = k * Math.Sin(angle);
                 s.Phase[i] = rnd.NextDouble() * 2 * Math.PI;

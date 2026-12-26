@@ -248,15 +248,25 @@ namespace HopelessWater
             Vector3D rel = p - centre; double r = rel.Length();
             if (r < 1) return false;
             Vector3D dir = rel / r;
+            bool customSea = SheetLakes.HasCustomSeaLevel(m, shift);
+            double activeSea = SheetLakes.ActiveSeaLevel(m, k, shift);
             double level = double.NaN; string name = null;
-            if (allowSea && !double.IsNaN(m.SeaRadius) && m.Ocean(dir)) { level = m.SeaRadius * k + shift; name = "sea"; }
+            bool seaHere = allowSea && !double.IsNaN(m.SeaRadius)
+                && (m.Ocean(dir) || (customSea && r < m.SeaRadius * k + shift));
+            if (seaHere)
+            {
+                level = m.SeaRadius * k + shift;
+                name = "sea";
+            }
             else if (m.Lakes != null)
             {
                 int L = m.LakeAt(dir);
                 if (L >= 0 && L < m.Lakes.Length)
                 {
+                    if (m.LakeOwner != null && (L >= m.LakeOwner.Length || m.LakeOwner[L] != 1)) return false;
                     level = m.Lakes[L].Level * k + shift;
                     if (planet != 0 && !SheetLakes.BasinLevelFor(planet, L, ref level)) return false;
+                    if (SheetLakes.IsLakeSubmergedUnderSea(level, activeSea)) return false;
                     name = "lake";
                 }
             }

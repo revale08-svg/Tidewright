@@ -92,7 +92,7 @@ namespace HopelessWater
                 GpuShader.OceanSlot, GpuShader.LakeSlot, GpuShader.TileGroundSlot, GpuShader.TileWetSlot,
                 GpuShader.PatchSlot, GpuShader.FftSlot, GpuShader.LeanSlot, GpuShader.WakeSlot,
                 GpuShader.OwnSlot, GpuShader.SurfSlot, GpuShader.RiverSlot, 53, 54, 55, GpuShader.WakeHullSlot,
-                GpuShader.FineIdxSlot, GpuShader.FineAtlasSlot
+                GpuShader.FineIdxSlot, GpuShader.FineAtlasSlot, GpuShader.ShoreFieldSlot
             };
             for (int i = 0; i < srv.Length; i++)
             {

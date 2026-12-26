@@ -269,7 +269,7 @@ namespace HopelessWater
                 if (api == null || api.Camera == null)
                     return;
                 var sample = WaterBody.At(api.Camera.Position);
-                if (!sample.Hit || sample.Depth <= 0)
+                if (!Revale.WaterVisuals.VisualSupport.HasRenderedSurface(sample, HopelessHydro.HydroSession.Underwater, GpuWater.HasUntiledSea) || sample.Depth <= 0)
                     return;
             }
 

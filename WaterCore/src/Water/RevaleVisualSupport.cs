@@ -220,21 +220,42 @@ namespace Revale.WaterVisuals
             float density=.38f+.10f*(1-(float)Math.Exp(-Math.Max(0,depth-1)/12));
             return Math.Min(.60f,density*Immersion)*b*b*(3-2*b);
         }
+        internal static bool HasRenderedSurface(WaterSample water, bool hydroUnderwater = false, bool untiledSeaActive = false)
+        {
+            if (!water.Hit) return false;
+            if (water.Owner != null && (water.Owner.Sheet != null || water.Owner.Pocket != null)) return true;
+            if (water.Ring) return true;
+            if (hydroUnderwater && string.Equals(water.Lake, "hydro", StringComparison.OrdinalIgnoreCase)) return true;
+            if (water.Owner == null && untiledSeaActive && string.Equals(water.Lake, "sea", StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        internal static bool ShouldTriggerUnderwaterFx(WaterSample water, bool window, bool inExternalAir, bool inDryHull,
+            bool hydroUnderwater = false, bool untiledSeaActive = false)
+        {
+            if (!HasRenderedSurface(water, hydroUnderwater, untiledSeaActive)) return false;
+            bool isWaterLiquid = water.Owner == null || water.Owner.Liquid == HopelessWorlds.Liquids.WaterKind;
+            if (!isWaterLiquid || inExternalAir) return false;
+            return window || (DisplayedSea.Submerged(water.Depth) && !inDryHull);
+        }
+
         static void UnderwaterTint()
         {
             var cam=MyAPIGateway.Session.Camera;var water=DisplayedSea.VisualAt(cam.Position);   // 0.1.3: the depth under the surface the GPU draws (WaterBody.At stays for physics)
             // 0.10.3 (from 0.10.2): from a drained room's air the wash is drawn for the sea outside its windows only (RoomMask: the
             // room's box in four floats, marker -7.2); a room another plugin draws as air gets no wash at all
+            bool hydroUnder = HopelessHydro.HydroSession.Underwater;
+            bool untiledSea = GpuWater.HasUntiledSea;
+            bool rendered = HasRenderedSurface(water, hydroUnder, untiledSea);
             float m0=0,m1=0,m2=0,m3=0;
-            bool window=water.Hit && water.Up.LengthSquared()>.25 && HopelessWorlds.DryRoom.Window(cam.Position,water.Up,water.Depth,out m0,out m1,out m2,out m3);
-            bool isWaterLiquid = water.Owner == null || water.Owner.Liquid == HopelessWorlds.Liquids.WaterKind;
+            bool window=rendered && water.Up.LengthSquared()>.25 && HopelessWorlds.DryRoom.Window(cam.Position,water.Up,water.Depth,out m0,out m1,out m2,out m3);
             bool inExternalAir = HopelessWorlds.DryRoom.AirNow() && !window;
-            bool underFxHit = water.Hit && isWaterLiquid && !inExternalAir
-                && (window || (DisplayedSea.Submerged(water.Depth) && !GridWaterMask.Contains(cam.Position)));
+            bool inDryHull = GridWaterMask.Contains(cam.Position);
+            bool underFxHit = ShouldTriggerUnderwaterFx(water, window, inExternalAir, inDryHull, hydroUnder, untiledSea);
             UnderwaterEnvironmentPass.PublishSnapshot(cam.Position,water.Up,(float)water.Depth,
                 underFxHit,m0,m1,m2,m3,window,water.Owner);
             if (underFxHit && UnderwaterEnvironmentPass.IsDrawingThisFrame()) return;
-            if(!water.Hit || (!window && GridWaterMask.Contains(cam.Position))) return;
+            if(!rendered || (!window && inDryHull)) return;
             // The legacy wash packs unsigned eye depth and needs the submerged engine fog tag.
             if (window && !DisplayedSea.Submerged(water.Depth)) return;
             float alpha=UnderwaterBlend(water.Hit,water.Depth);

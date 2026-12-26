@@ -27,7 +27,7 @@ namespace HopelessWater
         struct Rec { public long Key; public Vector3D At, Centre, Cur, Rel; public double Depth, Reach, Half, Last, Seen; public bool Used; }
         static readonly Rec[] _r = new Rec[Slots];
         static readonly object _lock = new object();
-        static readonly List<float> _births = new List<float>(); static readonly List<int> _birthRec = new List<int>();
+        static readonly List<float> _births = new List<float>(MaxBirths * 7); static readonly List<int> _birthRec = new List<int>(MaxBirths);
         static readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
         static DxBuffer _em, _bb; internal static ShaderResourceView EmSrv, BirthSrv;
         static readonly float[] _emData = new float[Slots * 16]; static float[] _bData = new float[MaxBirths * 8];
@@ -38,7 +38,7 @@ namespace HopelessWater
         /// <summary>The particles are taken on the GPU (else the old CPU effects draw as before).</summary>
         internal static bool Take { get { return TestTake || (GpuDiffuse.On && GpuDiffuseDrive.Ready && EmSrv != null); } }
         internal static bool TestTake;                     // the Lab
-        internal static void Reset() { lock (_lock) { Array.Clear(_r, 0, _r.Length); _births.Clear(); _birthRec.Clear(); } }
+        internal static void Reset() { lock (_lock) { Array.Clear(_r, 0, _r.Length); _births.Clear(); _birthRec.Clear(); } _lastCliffSprayTime = double.NegativeInfinity; }
 
         internal static void DropDeviceGpu()
         {
@@ -155,6 +155,149 @@ namespace HopelessWater
             }
             RecordsLive = live; BodiesLive = bodies;
             return nb;
+        }
+
+        static double _lastCliffSprayTime = -10.0;
+        static int _cliffSprayCursor;
+
+        /// <summary>Game-free: true when a steep windward rock face (cliffW &gt; 0.65) receives an active breaking surge.</summary>
+        internal static bool ShouldEmitCliffSpray(float cliffW, float windward, float surge01)
+        {
+            return cliffW > 0.65f && windward > 0.25f && surge01 > 0.58f;
+        }
+
+        /// <summary>Game-free: compute upward + seaward rebound spray velocity (m/s) for cliff-impact bursts.</summary>
+        internal static Vector3D ComputeCliffSprayVelocity(Vector3D up, Vector3D shoreInwardWorld, float cliffW, float windward, float u10, int seed)
+        {
+            double speed = Math.Max(2.5, Math.Min(11.5, (2.2 + 0.35 * u10) * (0.55 + 0.45 * cliffW) * (0.50 + 0.50 * windward)));
+            Vector3D offshore = -shoreInwardWorld;
+            Vector3D tang = Vector3D.Cross(up, offshore);
+            if (tang.LengthSquared() < 1e-6) tang = Vector3D.Zero; else tang = Vector3D.Normalize(tang);
+            uint h = unchecked((uint)(seed * 747796405 + 2891336453));
+            h = ((h >> ((int)(h >> 28) + 4)) ^ h) * 277803737u;
+            double j0 = ((h & 0xFFFFu) / 65535.0) - 0.5;
+            double j1 = (((h >> 16) & 0xFFFFu) / 65535.0) - 0.5;
+            return up * (speed * (0.85 + 0.35 * j0)) + offshore * (speed * (0.48 + 0.25 * j1)) + tang * (speed * 0.40 * j0);
+        }
+
+        static float HalfToFloat(ushort h)
+        {
+            int s = (h >> 15) & 1;
+            int e = (h >> 10) & 31;
+            int m = h & 1023;
+            float v;
+            if (e == 0) v = (float)(m * (1.0 / 16777216.0));
+            else if (e == 31) v = m == 0 ? float.PositiveInfinity : float.NaN;
+            else v = (float)((1.0 + m * (1.0 / 1024.0)) * Math.Pow(2.0, e - 15));
+            return s != 0 ? -v : v;
+        }
+
+        static bool SampleFineRelGround(SheetLake sheet, double cxM, double cyM, out float relH)
+        {
+            relH = 0f;
+            if (sheet == null || sheet.Grid == null || sheet.Band == null || sheet.FineBlock == null || sheet.FineAtlas == null || sheet.Sub <= 1)
+                return false;
+            var g = sheet.Grid;
+            int n = g.N, S = sheet.Sub;
+            double u = cxM / g.Cell, v = cyM / g.Cell;
+            int cx = (int)Math.Floor(u), cy = (int)Math.Floor(v);
+            if (cx < 0 || cy < 0 || cx >= n || cy >= n) return false;
+            int ci = cx + n * cy;
+            if (!sheet.Band[ci]) return false;
+            int blk = sheet.FineBlock[ci] - 1;
+            if (blk < 0) return false;
+            int fx = Math.Max(0, Math.Min(S - 1, (int)Math.Floor((u - cx) * S)));
+            int fy = Math.Max(0, Math.Min(S - 1, (int)Math.Floor((v - cy) * S)));
+            int width = GpuData.FineRow * S;
+            int ix = (blk % GpuData.FineRow) * S + fx;
+            int iy = (blk / GpuData.FineRow) * S + fy;
+            int idx = iy * width + ix;
+            if ((uint)idx >= (uint)sheet.FineAtlas.Length) return false;
+            relH = HalfToFloat(sheet.FineAtlas[idx]);
+            return !float.IsNaN(relH) && !float.IsInfinity(relH);
+        }
+
+        /// <summary>Zero-alloc game-thread cliff-impact spray emitter: probes the nearest windward shoreline around the camera
+        /// at ~6 Hz using 2 m FineAtlas waterline walk + slope (M5) and emits 4-6 GPU diffuse spray droplets whenever
+        /// steep rock (cliffW &gt; 0.65) meets a windward wave surge.</summary>
+        internal static void TryEmitCliffSpray(WaterLake lake, Vector3D camPos, double time, float swashPhaseRad)
+        {
+            if (!Take || lake == null || lake.Sheet == null || lake.Sheet.Grid == null) return;
+            var sf = lake.Sheet.PrebuiltShore;
+            if (sf == null || !sf.HasShore) return;
+            double dt = time - _lastCliffSprayTime;
+            if (dt >= 0.0 && dt < 0.16) return;
+            _lastCliffSprayTime = time;
+            var g = lake.Sheet.Grid;
+            Vector3D rel = camPos - lake.Centre;
+            double r = rel.Length();
+            if (r < 10.0) return;
+            var uv = g.UV(rel);
+            double cx = uv.X * g.Cell, cy = uv.Y * g.Cell;
+            float distM, inX, inY;
+            if (!sf.SampleSmoothed(cx, cy, out distM, out inX, out inY)) return;
+            if (distM < -40f || distM > 140f) return;
+            // Walk along shore-inward direction to the real waterline using 2 m FineAtlas samples (M5)
+            double step = Math.Max(0.0, Math.Min(90.0, distM));
+            double sx = cx + inX * step, sy = cy + inY * step;
+            float fineStepM = lake.Sheet.Sub > 1 ? (float)(g.Cell / lake.Sheet.Sub) : 2.0f;
+            float relAt;
+            if (SampleFineRelGround(lake.Sheet, sx, sy, out relAt))
+            {
+                double dirSign = relAt < 0f ? 1.0 : -1.0;
+                for (int k = 0; k < 16; k++)
+                {
+                    double nx = sx + inX * (dirSign * fineStepM);
+                    double ny = sy + inY * (dirSign * fineStepM);
+                    float nextRel;
+                    if (!SampleFineRelGround(lake.Sheet, nx, ny, out nextRel)) break;
+                    if ((relAt < 0f && nextRel >= 0f) || (relAt >= 0f && nextRel < 0f))
+                    {
+                        double frac = Math.Abs(nextRel - relAt) > 1e-4f ? Math.Abs(relAt) / Math.Abs(nextRel - relAt) : 0.5;
+                        sx = sx + (nx - sx) * frac;
+                        sy = sy + (ny - sy) * frac;
+                        break;
+                    }
+                    sx = nx; sy = ny; relAt = nextRel;
+                }
+            }
+            float bedSlope;
+            float hPx, hMx, hPy, hMy;
+            if (SampleFineRelGround(lake.Sheet, sx + fineStepM, sy, out hPx)
+                && SampleFineRelGround(lake.Sheet, sx - fineStepM, sy, out hMx)
+                && SampleFineRelGround(lake.Sheet, sx, sy + fineStepM, out hPy)
+                && SampleFineRelGround(lake.Sheet, sx, sy - fineStepM, out hMy))
+            {
+                double inv2h = 0.5 / Math.Max(0.5, fineStepM);
+                double fgx = (hPx - hMx) * inv2h, fgy = (hPy - hMy) * inv2h;
+                bedSlope = (float)Math.Sqrt(fgx * fgx + fgy * fgy);
+            }
+            else
+            {
+                double gx, gy;
+                SurfaceFrame.Ground(lake.Sheet, sx / g.Cell, sy / g.Cell, out gx, out gy);
+                bedSlope = (float)Math.Sqrt(gx * gx + gy * gy);
+            }
+            float cliffW = Math.Max(0f, Math.Min(1f, (bedSlope - 0.8f) / 0.4f));
+            double ang = lake.WindAngle;
+            float wx = (float)Math.Cos(ang), wy = (float)Math.Sin(ang);
+            float windward = inX * wx + inY * wy;
+            float u10 = lake.Waves != null ? (float)lake.Waves.U10 : 6f;
+            float surge01 = 0.5f + 0.5f * (float)Math.Cos(swashPhaseRad + 0.42f * (float)Math.Sin(swashPhaseRad) - 0.34f * (1f - (float)Math.Cos(swashPhaseRad)));
+            if (!ShouldEmitCliffSpray(cliffW, windward, surge01)) return;
+            Vector3D dir = g.Dir(sx / g.Cell, sy / g.Cell);
+            Vector3D impactWorld = lake.Centre + dir * (g.R0 + lake.Sheet.Level + 0.35);
+            if (Vector3D.DistanceSquared(impactWorld, camPos) > 120.0 * 120.0) return;
+            Vector3D inWorld = Vector3D.Normalize(g.E1 * inX + g.E2 * inY);
+            int rec = PlaneAt(impactWorld, 14.0, lake.Centre, 4.0);
+            if (rec < 0) return;
+            int count = cliffW > 0.85f ? 6 : 4;
+            int seedBase = ++_cliffSprayCursor * 17;
+            for (int k = 0; k < count; k++)
+            {
+                Vector3D vel = ComputeCliffSprayVelocity(dir, inWorld, cliffW, windward, u10, seedBase + k);
+                Drop(rec, impactWorld + dir * (0.15 + 0.08 * k), vel);
+            }
         }
 
         internal static string Describe()

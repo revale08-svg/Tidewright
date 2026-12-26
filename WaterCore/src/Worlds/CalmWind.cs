@@ -100,7 +100,7 @@ namespace HopelessWorlds
             if (clearLowLat)
             {
                 double c = CalmCycle01(dir, worldTimeSeconds);
-                double calmed = baseSea * (0.35 + 0.65 * c); // ~1.4–2.5 m/s in doldrums & subtropical highs during calm spells
+                double calmed = baseSea * (0.78 + 0.22 * c); // 2026-12-26: a sea's lull is about 5-7 m/s (it was 1.4-2.5: a flat sea with no crests). Lakes keep their glassy spells.
                 double stormBeltKeep = Smoothstep(32.0, 44.0, latDeg); // storm belts 42°..64° 100% intact (keep=1)
                 return calmed + (baseSea - calmed) * stormBeltKeep; // lerp
             }

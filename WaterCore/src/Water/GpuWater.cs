@@ -70,7 +70,7 @@ namespace HopelessWater
         internal Vector4 Bd0, Bd1; internal float Phase;
         internal Vector4 Storm;             // 2026-10-23 the storm sea's shader input (StormSea.ShaderIn); 0: not a sea
         internal float NearR;               // 2026-10-23 the near disc's radius (m; 0: none) -- GpuShader mode 3 (unused since the gravity grid)
-        internal float DiscR; internal int DiscRings, DiscS0, DiscDrawn;   // 2026-10-23 the gravity grid: outer ring (m), rings, its window of sectors
+        internal float DiscR; internal int DiscRings, DiscS0, DiscDrawn, DiscAll;   // 2026-10-23 the gravity grid: outer ring (m), rings, its window of sectors
         internal float SprayCp;             // 2026-10-23 the spindrift (mode 4): the dominant waves' phase speed (m/s); 0: none
         internal FftSea.Pair Fft;           // 2026-10-23 the Fourier sea (FftSeaDrive) when this body is the one it builds; null: wave bands
         internal float FftScale = 1f;       // ForShared amplitude vs the published sea (1 for the owner)
@@ -92,7 +92,7 @@ namespace HopelessWater
             Waves = false; WaveCount = 0;
             Bd0 = default(Vector4); Bd1 = default(Vector4); Phase = 0f;
             Storm = default(Vector4); NearR = 0f;
-            DiscR = 0f; DiscRings = 0; DiscS0 = 0; DiscDrawn = 0;
+            DiscR = 0f; DiscRings = 0; DiscS0 = 0; DiscDrawn = 0; DiscAll = 0;
             SprayCp = 0f;
             Fft = null; FftScale = 1f; FftHold = false;
             FftStampA = 0L; FftStampB = 0L; FftFrac = 0f; FftCamX = 0.0; FftCamY = 0.0;
@@ -259,7 +259,7 @@ namespace HopelessWater
         /// <summary>Every frame, from MovingSurface.Draw: what to draw, from the camera's place.</summary>
         internal static void Frame(Vector3D eye, double tanY, double screenH, double t, MatrixD view, double aspect)
         {
-            if (Off || Fault != null || !Hooked) { _frame = null; GpuWave4.RevokeOceanShore(); WaterSurfaceMap.Clear(); return; }
+            if (Off || Fault != null || !Hooked) { _frame = null; System.Threading.Volatile.Write(ref _hasUntiledSea, 0); GpuWave4.RevokeOceanShore(); WaterSurfaceMap.Clear(); return; }
             _view = view; _tanY = tanY; _aspect = aspect;
             try
             {
@@ -287,6 +287,19 @@ namespace HopelessWater
                     {
                         fr.FftA = bestFftSnap.Fft.Prev; fr.FftB = bestFftSnap.Fft.Cur;
                         fr.FftStampA = bestFftSnap.FftStampA; fr.FftStampB = bestFftSnap.FftStampB;
+                    }
+                    // Track 1: localized cliff-impact spray bursts on steep windward coastal faces (zero alloc, ~6 Hz gated)
+                    if (GpuDiffuseFx.Take && fr.Bodies.Count > 0)
+                    {
+                        WaterLake cliffLake = fr.WakeLake;
+                        if (cliffLake == null)
+                            for (int ci = 0; ci < fr.Bodies.Count; ci++)
+                                if (fr.Bodies[ci].Lake != null && fr.Bodies[ci].Lake.Sheet != null) { cliffLake = fr.Bodies[ci].Lake; break; }
+                        if (cliffLake != null)
+                        {
+                            float swashRad = GpuWave4.SwashPhase01(t, GpuWave4.ShoreWaveOmega) * (float)(2.0 * Math.PI);
+                            GpuDiffuseFx.TryEmitCliffSpray(cliffLake, eye, t, swashRad);
+                        }
                     }
                 }
                 // 2026-10-24 the interaction field's stamps, from the bodies, grids and thrusters round the camera (game thread)
@@ -364,7 +377,7 @@ namespace HopelessWater
                         }
                         if (GpuWakeSources.LastShipSpeed >= 1.5) _wakeDetailAt = t;
                         if (wb != null && t - _wakeDetailAt < 8)
-                            wb.DiscRings = GpuData.DiscRingCount(wb.DiscR, wake: true);
+                            wb.DiscRings = Math.Max(wb.DiscRings, GpuData.DiscRingCount(wb.DiscR, wake: true));   // the sea's own mesh is already finer
                         WakeTick = Environment.TickCount;
                         GpuWakeDepth.Tick(wl, fr.WakeKey, level, fr.WakeCamX, fr.WakeCamY);   // 2026-10-25 where the shore damps the field
                         // 2026-11-08 the near-shore water (GpuSurfDrive): its window round the camera on the sea tile (the Fourier sea's body)
@@ -381,7 +394,7 @@ namespace HopelessWater
                 WaterSurfaceMap.Prepare(fr, eye);
                 if (!WakesOff) GpuWakeSplash.Draw();
             }
-            catch (Exception ex) { Fault = "frame: " + ex.Message; Log.Line("gpu water: OFF (the billboards draw the water again) -- " + ex); _frame = null; GpuWave4.RevokeOceanShore(); WaterSurfaceMap.Clear(); }
+            catch (Exception ex) { Fault = "frame: " + ex.Message; Log.Line("gpu water: OFF (the billboards draw the water again) -- " + ex); _frame = null; System.Threading.Volatile.Write(ref _hasUntiledSea, 0); GpuWave4.RevokeOceanShore(); WaterSurfaceMap.Clear(); }
         }
 
         static MatrixD _view = MatrixD.Identity; static double _tanY = 0.7, _aspect = 16.0 / 9.0;
@@ -498,6 +511,8 @@ namespace HopelessWater
         internal const int FramePoolSize = 8;
         static readonly GpuFrame[] _framePool = CreateFramePool();
         static int _frameSlot;
+        static int _hasUntiledSea;
+        internal static bool HasUntiledSea { get { return System.Threading.Volatile.Read(ref _hasUntiledSea) != 0; } }
         static Sandbox.Game.Entities.MyPlanet _groundPlanet;
         static Vector3D _groundCentre;
         static readonly Func<Vector3D, double, double> _cachedGround = (d, r) => FarBodies.Ground(_groundPlanet, _groundCentre, d, r);
@@ -524,6 +539,7 @@ namespace HopelessWater
             for (int i = 0; i < _framePool.Length; i++) _framePool[i] = new GpuFrame();
             _frameSlot = 0;
             _groundPlanet = null;
+            System.Threading.Volatile.Write(ref _hasUntiledSea, 0);
         }
 
         static GpuFrame Build(Vector3D eye, double tanY, double screenH, double t)
@@ -537,7 +553,7 @@ namespace HopelessWater
             int rainLvl = RainSurface.LiveRainLvl(eye);
             var wetTiles = WaterBody.All;
             var dryTiles = SheetLakes.DryManifestTiles;
-            bool oceanTile = false, manifestSeaTile = false;
+            bool oceanTile = false, manifestSeaTile = false, untiledSea = false;
             for (int i = 0; i < wetTiles.Length + dryTiles.Length; i++)
             {
                 var lake = i < wetTiles.Length ? wetTiles[i] : dryTiles[i - wetTiles.Length];
@@ -591,7 +607,7 @@ namespace HopelessWater
                 // storm whitecaps: open sea, saved ocean, and fetch-rich liquid lakes
                 if (lake.Liquid == Liquids.WaterKind && lake.Waves != null && (lake.Body == -1 || lake.Body == -2 || (lake.Body >= 0 && lake.Waves.Fetch >= 300.0))) b.Storm = Storm(lake.Waves.U10, lake.Waves.Hs / 4);
                 // 2026-10-23 THE GRAVITY GRID: every body is the disc of rings round the camera's foot, out to its horizon (GpuData.Disc)
-                GpuData.Disc(lake.Centre - eye, level, _view, _tanY, _aspect, out b.DiscR, out b.DiscRings, out b.DiscS0, out b.DiscDrawn);
+                GpuData.Disc(lake.Centre - eye, level, _view, _tanY, _aspect, (lake.Body == -1 || lake.Body == -2) && b.Fft != null, out b.DiscR, out b.DiscRings, out b.DiscS0, out b.DiscDrawn, out b.DiscAll);
                 // v0.2.4: frustum-cull off-screen/behind-camera lakes (non-sea bodies only) to prevent DXGI_ERROR_DEVICE_HUNG.
                 // v0.2.23: keep lakes within tileCentreR + 512 m unculled so 60 Hz game-thread _view vs 120 Hz render-thread
                 // camera lag during fast scenery pans can never transiently cull a nearby or occupied lake.
@@ -638,6 +654,7 @@ namespace HopelessWater
                     {
                         var b = f.AcquireBody();
                         b.Id = 0; b.Level = level; b.Kind = SheetLakes.BodyLiquid(m, -1); b.Name = "the sea"; b.FarDepth = FarBodies.DefaultDepth;
+                        untiledSea = true;
                         Vector4 bd0, bd1; float ph;
                         GpuData.FarCodes(d, b.Kind == Liquids.WaterKind ? W.SeaWind.At(d) : SheetLakes.BodyWind, W.Emitter.Drawable(b.Kind), W.MoonLight.Code, out bd0, out bd1, out ph, rainLvl);   // 2026-10-23: the sea's wind by latitude
                         b.Bd0 = bd0; b.Bd1 = bd1; b.Phase = ph;
@@ -667,11 +684,13 @@ namespace HopelessWater
             // (and its falls), so its water is drawn by its own program everywhere, not as billboards where Water has nothing
             if (!any)
             {
+                System.Threading.Volatile.Write(ref _hasUntiledSea, 0);
                 Vector3D hc;
                 if (GpuHydro.Fresh(out hc)) { f.HydroOnly = true; f.Centre = hc; return f; }
                 f.Reset();
                 return null;
             }
+            System.Threading.Volatile.Write(ref _hasUntiledSea, untiledSea ? 1 : 0);
             return f;
         }
 
@@ -1066,7 +1085,7 @@ namespace HopelessWater
         static readonly float[] _fftKeep = new float[16];
         static readonly float[] _fftBasisKeep = new float[8];
         static ShaderResourceView _keepFftSrv;
-        static readonly int[] UnbindSlots = { GpuShader.OceanSlot, GpuShader.LakeSlot, GpuShader.TileGroundSlot, GpuShader.TileWetSlot, GpuShader.PatchSlot, GpuShader.RiverSlot, GpuShader.FftSlot, GpuShader.LeanSlot, GpuShader.WakeSlot, GpuShader.OwnSlot, GpuShader.SurfSlot, GpuShader.CoastSlot, GpuShader.FineIdxSlot, GpuShader.FineAtlasSlot };
+        static readonly int[] UnbindSlots = { GpuShader.OceanSlot, GpuShader.LakeSlot, GpuShader.TileGroundSlot, GpuShader.TileWetSlot, GpuShader.PatchSlot, GpuShader.RiverSlot, GpuShader.FftSlot, GpuShader.LeanSlot, GpuShader.WakeSlot, GpuShader.OwnSlot, GpuShader.SurfSlot, GpuShader.ShoreFieldSlot, GpuShader.CoastSlot, GpuShader.FineIdxSlot, GpuShader.FineAtlasSlot };
 
         static void KeepFft(ShaderResourceView srv, GpuBody body)
         {
@@ -1311,7 +1330,8 @@ namespace HopelessWater
                     // v0.2.4: if a brand-new non-priority lake tile was deferred by the 1-upload/frame throttle,
                     // skip drawing it cleanly this frame instead of binding null tile SRVs.
                     if (b.Tile != null && tile == null) continue;
-                    bool fineTile = tile != null && tile.Length > 3;
+                    bool fineTile = tile != null && tile.Length > 3 && tile[2] != null && tile[3] != null;
+                    ShaderResourceView shoreTileSrv = tile != null && tile.Length > 4 ? tile[4] : null;
                     b.FineSub = fineTile ? b.Tile.Sub : 0;
                     b.CoastOn = coastSrv != null && IsOceanBody(b) && f.PlanetId != 0 && f.PlanetId == coastPlanet && Math.Abs(b.Level - coastLevel) < 0.05;
                     bool sea = b.Lake != null && FftSeaDrive.IsSea(b.Lake);
@@ -1391,6 +1411,8 @@ namespace HopelessWater
                     ctx.PixelShader.SetShaderResource(GpuShader.FineIdxSlot, fineTile ? tile[2] : null);
                     ctx.VertexShader.SetShaderResource(GpuShader.FineAtlasSlot, fineTile ? tile[3] : null);
                     ctx.PixelShader.SetShaderResource(GpuShader.FineAtlasSlot, fineTile ? tile[3] : null);
+                    ctx.VertexShader.SetShaderResource(GpuShader.ShoreFieldSlot, shoreTileSrv);
+                    ctx.PixelShader.SetShaderResource(GpuShader.ShoreFieldSlot, shoreTileSrv);
                     ctx.PixelShader.SetShaderResource(GpuShader.CoastSlot, b.CoastOn ? coastSrv : null);
                     ctx.PixelShader.SetShaderResource(0, Atlas(b.Kind));
                     // 2026-10-23 THE GRAVITY GRID: the body's whole water, rings round the camera's foot out to its horizon (no screen grid)
@@ -1435,6 +1457,9 @@ namespace HopelessWater
                     ctx.PixelShader.SetShaderResource(GpuShader.FineIdxSlot, sprayFineTile ? sprayTile[2] : null);
                     ctx.VertexShader.SetShaderResource(GpuShader.FineAtlasSlot, sprayFineTile ? sprayTile[3] : null);
                     ctx.PixelShader.SetShaderResource(GpuShader.FineAtlasSlot, sprayFineTile ? sprayTile[3] : null);
+                    ShaderResourceView sprayShoreSrv = sprayTile != null && sprayTile.Length > 4 ? sprayTile[4] : null;
+                    ctx.VertexShader.SetShaderResource(GpuShader.ShoreFieldSlot, sprayShoreSrv);
+                    ctx.PixelShader.SetShaderResource(GpuShader.ShoreFieldSlot, sprayShoreSrv);
                     ctx.PixelShader.SetShaderResource(GpuShader.CoastSlot, sprayBody.CoastOn ? coastSrv : null);
                     ctx.PixelShader.SetShaderResource(0, Atlas(sprayBody.Kind));
                     GpuData.FillCb(Cb, f, sprayBody, rel, 4, SprayN, 0, 0, sprayPair, sprayFrac, sprayFftOn, sprayFftHold);
@@ -1810,7 +1835,7 @@ namespace HopelessWater
             _fallVs = null; _fallPs = null; _fallBuf = null; _fallCb = null; _fallSrv = null;
             DropGpu(_hydVs); DropGpu(_hydPs); DropGpu(_hydBuf); DropGpu(_hydSrv);
             _hydVs = null; _hydPs = null; _hydBuf = null; _hydSrv = null; GpuHydro.Ready = false;
-            foreach (var kv in _tiles) if (kv.Value != null) foreach (var s in kv.Value) { if (s != null) { try { if (s.Resource != null) s.Resource.Dispose(); } catch { } DropGpu(s); } }
+            foreach (var kv in _tiles) DisposeTileSrvs(kv.Value);
             _tiles.Clear(); _tileIce.Clear(); _tileTerrain.Clear();
             foreach (var kv in _atlas) DropGpu(kv.Value);
             _atlas.Clear();
@@ -2580,6 +2605,8 @@ namespace HopelessWater
             ctx.PixelShader.SetShaderResource(GpuShader.FineIdxSlot, null);
             ctx.VertexShader.SetShaderResource(GpuShader.FineAtlasSlot, null);
             ctx.PixelShader.SetShaderResource(GpuShader.FineAtlasSlot, null);
+            ctx.VertexShader.SetShaderResource(GpuShader.ShoreFieldSlot, null);
+            ctx.PixelShader.SetShaderResource(GpuShader.ShoreFieldSlot, null);
             ctx.PixelShader.SetShaderResource(GpuShader.CoastSlot, null);
         }
 
@@ -2627,7 +2654,7 @@ namespace HopelessWater
             ShaderResourceView[] previous = v;
             WaterLake owner = null; foreach (var wl in WaterBody.All) if (ReferenceEquals(wl.Sheet, L)) { owner = wl; break; }
             var live = new HashSet<SheetLake>(); var f = _frame; if (f != null) foreach (var b in f.Bodies) if (b.Tile != null) live.Add(b.Tile);
-            foreach (var old in _tiles.Keys.Where(x => !live.Contains(x)).ToList()) { foreach (var s in _tiles[old]) { s.Resource.Dispose(); s.Dispose(); } _tiles.Remove(old); _tileIce.Remove(old); _tileTerrain.Remove(old); }
+            foreach (var old in _tiles.Keys.Where(x => !live.Contains(x)).ToList()) { DisposeTileSrvs(_tiles[old]); _tiles.Remove(old); _tileIce.Remove(old); _tileTerrain.Remove(old); }
             // v0.2.4: use prepacked bytes from worker thread; repack GpuGroundBytes if SeaIce.Live bumped IceVersion
             if (L.GpuWetBytes == null || L.GpuGroundBytes == null) L.PrepareGpuAndShore();
             else if (L.GpuGroundIceVersion != L.IceVersion) L.PackGpuGround();
@@ -2653,20 +2680,38 @@ namespace HopelessWater
             using (var gt = Immutable(gb, n, n, SharpDX.DXGI.Format.R32G32_Float, 8))
             using (var wt = Immutable(wb, n, n, SharpDX.DXGI.Format.R32G32_UInt, 8))
             {
+                ShaderResourceView shoreSrv = null;
+                if (L.GpuShoreBytes != null && L.GpuShoreBytes.Length == n * n * 8)
+                {
+                    using (var st = Immutable(L.GpuShoreBytes, n, n, SharpDX.DXGI.Format.R16G16B16A16_Float, 8))
+                        shoreSrv = new ShaderResourceView(_device, st);
+                }
                 if (L.GpuFineIdxBytes != null && L.GpuFineAtlasBytes != null && L.GpuFineW > 0)
                 {
                     using (var it = Immutable(L.GpuFineIdxBytes, n, n, SharpDX.DXGI.Format.R32_UInt, 4))
                     using (var at = Immutable(L.GpuFineAtlasBytes, L.GpuFineW, L.GpuFineRows, SharpDX.DXGI.Format.R16_Float, 2))
-                        v = new[] { new ShaderResourceView(_device, gt), new ShaderResourceView(_device, wt), new ShaderResourceView(_device, it), new ShaderResourceView(_device, at) };
+                        v = new[] { new ShaderResourceView(_device, gt), new ShaderResourceView(_device, wt), new ShaderResourceView(_device, it), new ShaderResourceView(_device, at), shoreSrv };
                 }
-                else v = new[] { new ShaderResourceView(_device, gt), new ShaderResourceView(_device, wt) };
+                else v = new[] { new ShaderResourceView(_device, gt), new ShaderResourceView(_device, wt), null, null, shoreSrv };
             }
-            if (previous != null) foreach (var s0 in previous) { s0.Resource.Dispose(); s0.Dispose(); }
+            DisposeTileSrvs(previous);
             _tiles[L] = v;
             _tileIce[L] = IceKey(L);
             _tileTerrain[L] = L.TerrainVersion;
             _tileUploadsThisFrame++;
             return v;
+        }
+
+        static void DisposeTileSrvs(ShaderResourceView[] srvs)
+        {
+            if (srvs == null) return;
+            for (int i = 0; i < srvs.Length; i++)
+            {
+                var s = srvs[i];
+                if (s == null) continue;
+                try { if (!s.IsDisposed && s.Resource != null && !s.Resource.IsDisposed) s.Resource.Dispose(); } catch { }
+                DropGpu(s);
+            }
         }
 
         static ShaderResourceView Atlas(byte kind)

@@ -74,7 +74,7 @@ namespace HopelessWater
         /// grid: when it does, the field is a new draw and the old one is not faded out of), 24 m to 3 km.</summary>
         internal static void Lengths(double peakLambda, double[] L)
         {
-            double want = Math.Max(24.0, Math.Min(3072.0, 6 * peakLambda));
+            double want = Math.Max(192.0, Math.Min(3072.0, 6 * peakLambda));   // 2026-12-26: 24 m in a light wind was a visible repeat; the finest cascade still carries 0.16 m
             L[0] = 24.0 * Math.Pow(2, Math.Round(Math.Log(want / 24.0, 2)));
             for (int c = 1; c < FftField.Cascades; c++) L[c] = L[c - 1] / Ratio;
         }
@@ -128,6 +128,34 @@ namespace HopelessWater
             return 0.5 * beta / (ch * ch) / Math.Tanh(beta * Math.PI);
         }
 
+        /// <summary>Track 3 (Horvath 2015): fetch-driven open-ocean swell fraction (0 on sheltered inland lakes &lt; 5 km,
+        /// smoothly rising to 0.35 on large open oceans &gt;= 80 km fetch) without changing SpectrumKey or RNG determinism.</summary>
+        internal static double SwellFractionFor(double u10, double fetch)
+        {
+            if (double.IsNaN(fetch) || fetch <= 5000.0 || u10 <= 0.5) return 0.0;
+            double f01 = Math.Max(0.0, Math.Min(1.0, (Math.Log(fetch) - Math.Log(5000.0)) / (Math.Log(80000.0) - Math.Log(5000.0))));
+            return 0.35 * f01 * f01 * (3.0 - 2.0 * f01);
+        }
+
+        /// <summary>Track 3 (Horvath 2015): 2-spectrum wind + swell directional spreading (exact analytical normalization over -pi..pi).
+        /// Blends Donelan-Banner local wind sea with a tighter swell-narrowed sech^2 lobe so long ocean swells align naturally.</summary>
+        internal static double HorvathSwellSpread(double r, double th, double swellFraction)
+        {
+            double baseSpread = Spread(r, th);
+            if (swellFraction <= 1e-4) return baseSpread;
+            double s = Math.Max(0.0, Math.Min(1.0, swellFraction));
+            double beta;
+            if (r < 0.95) beta = 2.61 * Math.Pow(r, 1.3);
+            else if (r < 1.6) beta = 2.28 * Math.Pow(r, -1.3);
+            else beta = Math.Pow(10, -0.4 + 0.8393 * Math.Exp(-0.567 * Math.Log(r * r)));
+            // Narrow directional spread strongly near peak swell frequencies (r ~ 1) while preserving short-wave spread
+            double peakW = Math.Exp(-1.6 * (r - 1.0) * (r - 1.0));
+            double betaSwell = beta * (1.0 + 2.4 * s * (0.35 + 0.65 * peakW));
+            double ch = Math.Cosh(betaSwell * th);
+            double swellSpread = 0.5 * betaSwell / (ch * ch) / Math.Tanh(betaSwell * Math.PI);
+            return baseSpread * (1.0 - s) + swellSpread * s;
+        }
+
         internal static double Omega(double k, double g, double depth) { return Math.Sqrt(g * k * (depth > 0 ? Math.Tanh(k * depth) : 1)); }
         internal static double DOmegaDk(double k, double g, double depth)
         {
@@ -147,7 +175,8 @@ namespace HopelessWater
             double w = Omega(k, g, depth);
             double th = Math.Atan2(ky, kx) - windAngle;
             th = Math.Atan2(Math.Sin(th), Math.Cos(th));
-            return Jonswap(w, alpha, wp, g) * Tma(w, depth, g) * Spread(w / wp, th) * DOmegaDk(k, g, depth) / k;
+            double swellFrac = SwellFractionFor(u10, fetch);
+            return Jonswap(w, alpha, wp, g) * Tma(w, depth, g) * HorvathSwellSpread(w / wp, th, swellFrac) * DOmegaDk(k, g, depth) / k;
         }
 
         /// <summary>One cascade's fixed part: its wave vectors, frequencies and random amplitudes.</summary>
@@ -306,6 +335,7 @@ namespace HopelessWater
                 var vars = _vars;
                 F.Rms = (float)Math.Sqrt(vars[0] + vars[1] + vars[2]);
                 for (int i = 0; i < F.Tex.Length; i++) F.Half[i] = ToHalf(F.Tex[i]);     // the cascades (Breaking reads them as the GPU will)
+                _breakF = f;
                 Breaking(F, now, t);
                 for (int j = 0; j < 2 * FftField.N; j++)                                 // and the breaking block it wrote
                     for (int i = 3 * FftField.N; i < 4 * FftField.N; i++)
@@ -333,7 +363,8 @@ namespace HopelessWater
                         double aR = S.Re[id], aI = S.Im[id], bR = S.Re[im], bI = S.Im[im];
                         if (O != null && f < 1) { aR = f * aR + (1 - f) * O.Re[id]; aI = f * aI + (1 - f) * O.Im[id]; bR = f * bR + (1 - f) * O.Re[im]; bI = f * bI + (1 - f) * O.Im[im]; }
                         if (aR == 0 && aI == 0 && bR == 0 && bI == 0) { hRe[id] = 0; hIm[id] = 0; continue; }
-                        double ph = S.W[id] * t, cs = Math.Cos(ph), sn = Math.Sin(ph);
+                        // H1: Ifft2 sums e^{+ik.x}, so e^{-iwt} yields cos(k.x - wt), propagating downwind (+k // WindAngle).
+                        double ph = -S.W[id] * t, cs = Math.Cos(ph), sn = Math.Sin(ph);
                         hRe[id] = aR * cs - aI * sn + bR * cs - bI * sn;
                         hIm[id] = aR * sn + aI * cs - (bR * sn + bI * cs);
                     }
@@ -373,6 +404,8 @@ namespace HopelessWater
 
             /// <summary>Which of cascade 0's rest points are on a breaking crest now (the combined Jacobian of cascades 0 and 1 under
             /// the threshold that makes the breaking share Monahan's active whitecap fraction), their episodes and their foam.</summary>
+            double _breakF = 1; bool _jbBlend;
+
             void Breaking(FftField F, WaveSet now, double t)
             {
                 int N = FftField.N; double s0 = L[0] / N;
@@ -389,11 +422,17 @@ namespace HopelessWater
                 double share = HopelessWorlds.StormSea.ActiveShare * HopelessWorlds.StormSea.Whitecap(now.U10);
                 // the threshold: the J quantile at that share, found once a spectrum (its distribution does not change with time)
                 var key = _curSlot.Key;
-                if (!_jbSet || !_jbKey.Equals(key))
+                // 2026-12-26: while the wind changes the sea is a blend of two spectra. Found once at the blend's first frame, the limit was
+                // the OLD sea's: a rising wind then broke on nearly every crest and the whole surface went white. Found again until it settles.
+                bool blending = _breakF < 1;
+                if (!_jbSet || blending || _jbBlend || !_jbKey.Equals(key))
                 {
                     var sorted = _sorted; Array.Copy(_j, sorted, _j.Length); Array.Sort(sorted);
                     int q = (int)Math.Floor(share * sorted.Length);
-                    _jb = share <= 0 ? double.NegativeInfinity : sorted[Math.Max(0, Math.Min(sorted.Length - 1, q))];
+                    // under one cell's worth, the sharpest crest of the tile is not a breaker: put the limit past it by the share that is missing
+                    double cells = share * sorted.Length;
+                    _jb = share <= 0 ? double.NegativeInfinity : cells >= 1 ? sorted[Math.Max(0, Math.Min(sorted.Length - 1, q))] : sorted[0] - 0.10 * (1 - cells);
+                    _jbBlend = blending;
                     _jbKey = key; _jbSet = true;
                 }
                 F.BreakJ = (float)(double.IsNegativeInfinity(_jb) ? -1e9 : _jb);
@@ -530,15 +569,34 @@ namespace HopelessWater
 
         // ---- 2026-10-23 THE LEVEL OF DETAIL's slope moments (GpuShader HW_FftLean; Bruneton, Neyret & Holzschuch 2010): for the pair's
         // fields s (0 older, 1 newer) and cascades c, slice (s * 3 + c) * 2 + k, N x N, R16G16B16A16_FLOAT, one slice under the other
-        // (rows slice * N .. slice * N + N - 1): k 0 (sx, sy, sx^2, sy^2), k 1 (sx sy, cascade 0's foam, 0, 0). From the halves the GPU
+        // (rows slice * N .. slice * N + N - 1): k 0 (sx, sy, sx^2, sy^2), k 1 (sx sy, cascade 0's foam, the crest score, 0): the score is how hard
+        // the surface is pinched together here, -(Jxx + Jyy) over the whole sea's standard deviation of it, so the cascades' scores add to one
+        // unit-variance field and a fixed level of it is a fixed share of the sea, at every wind. From the halves the GPU
         // gets (the field as drawn); the squares made before the box filter that the mips are, so a mip's E[s^2] - E[s]^2 is the
         // variance under it.
         internal const int LeanSlices = 12;
+
+        /// <summary>The crest score's weight on each cascade: the shortest waves are the steepest and would scatter the caps into specks. CHOSEN.</summary>
+        internal static readonly float[] CrestWeight = { 0.50f, 1.0f, 0.0f };
+        /// <summary>1 / the standard deviation of the weighted Jxx + Jyy over the three cascades (independent, so their variances add); 0 for a flat sea.</summary>
+        internal static float CrestInv(FftField F)
+        {
+            int N = FftField.N; var T = HalfTable; var H = F.Half; double v = 0;
+            for (int c = 0; c < FftField.Cascades; c++)
+            {
+                double s = 0, s2 = 0;
+                for (int j = 0; j < N; j++)
+                    for (int i = 0; i < N; i++) { int b = F.Index(c, 1, i, j); double d = T[H[b + 2]] + T[H[b + 3]]; s += d; s2 += d * d; }
+                s /= N * N; v += CrestWeight[c] * CrestWeight[c] * Math.Max(0, s2 / (N * N) - s * s);
+            }
+            return v > 1e-10 ? (float)(1.0 / Math.Sqrt(v)) : 0f;
+        }
 
         /// <summary>Precomputes the 6 LEAN slope-moment slices for one FftField on the worker thread (reuses sx, sy, foam halves directly).</summary>
         internal static void FillLean(FftField F)
         {
             int N = FftField.N; var T = HalfTable; var H = F.Half; var dst = F.LeanHalf;
+            float inv = CrestInv(F);
             System.Threading.Tasks.Parallel.For(0, FftField.Cascades, c =>
             {
                 int k0 = c * 2;
@@ -551,7 +609,7 @@ namespace HopelessWater
                         ushort hfoam = c == 0 ? H[F.Index(3, 0, i, j) + 3] : (ushort)0;
                         int o0 = 4 * ((k0 * N + j) * N + i), o1 = 4 * (((k0 + 1) * N + j) * N + i);
                         dst[o0] = hsx; dst[o0 + 1] = hsy; dst[o0 + 2] = ToHalf(sx * sx); dst[o0 + 3] = ToHalf(sy * sy);
-                        dst[o1] = ToHalf(sx * sy); dst[o1 + 1] = hfoam; dst[o1 + 2] = 0; dst[o1 + 3] = 0;
+                        dst[o1] = ToHalf(sx * sy); dst[o1 + 1] = hfoam; dst[o1 + 2] = ToHalf(-inv * CrestWeight[c] * (T[H[b + 2]] + T[H[b + 3]])); dst[o1 + 3] = 0;
                     }
             });
             F.HasLean = true;
@@ -571,7 +629,7 @@ namespace HopelessWater
             for (int s = 0; s < 2; s++)
             {
                 var F = s == 0 ? f0 : cur;
-                var H = F.Half;
+                var H = F.Half; float inv = CrestInv(F);
                 for (int c = 0; c < FftField.Cascades; c++)
                 {
                     int k0 = (s * 3 + c) * 2;
@@ -584,7 +642,7 @@ namespace HopelessWater
                             ushort hfoam = c == 0 ? H[F.Index(3, 0, i, j) + 3] : (ushort)0;
                             int o0 = 4 * ((k0 * N + j) * N + i), o1 = 4 * (((k0 + 1) * N + j) * N + i);
                             dst[o0] = hsx; dst[o0 + 1] = hsy; dst[o0 + 2] = ToHalf(sx * sx); dst[o0 + 3] = ToHalf(sy * sy);
-                            dst[o1] = ToHalf(sx * sy); dst[o1 + 1] = hfoam; dst[o1 + 2] = 0; dst[o1 + 3] = 0;
+                            dst[o1] = ToHalf(sx * sy); dst[o1 + 1] = hfoam; dst[o1 + 2] = ToHalf(-inv * CrestWeight[c] * (T[H[b + 2]] + T[H[b + 3]])); dst[o1 + 3] = 0;
                         }
                 }
             }

@@ -20,9 +20,10 @@
 //
 // THE PROFILE (m/s at 10 m, |latitude| in degrees; CHOSEN from the above -- a smooth curve through these, the south's belt the
 // stronger one as on Earth):
-//      0  doldrums           4.0        Beaufort 3
-//     15  trade winds        7.0        Beaufort 4
-//     30  subtropical high   5.0        Beaufort 3
+// 2026-12-26 (owner: the sea to match the reference footage): the low latitudes raised by about 2.5 m/s -- a living sea with caps.
+//      0  doldrums           6.5        Beaufort 4
+//     15  trade winds        9.0        Beaufort 5
+//     30  subtropical high   7.5        Beaufort 4
 //     47-58 STORM BELT       south 25 (Beaufort 10, storm), north 21 (Beaufort 9, strong gale)  -- the owner's "always rough"
 //     72+ polar easterlies   8.0        Beaufort 5
 // Latitude is the manifest's (Manifest.Ocean: asin of the planet-frame direction's Y).
@@ -39,8 +40,8 @@ namespace HopelessWorlds
     {
         // |latitude| (deg) and U10 (m/s): the curve's nodes, south and north (CHOSEN, see the header)
         static readonly double[] Lat = { 0, 5, 15, 25, 30, 36, 47, 58, 66, 72, 90 };
-        static readonly double[] South = { 4.0, 4.5, 7.0, 7.0, 5.0, 6.0, 25.0, 25.0, 12.0, 8.0, 8.0 };
-        static readonly double[] North = { 4.0, 4.5, 7.0, 7.0, 5.0, 6.0, 21.0, 21.0, 11.0, 8.0, 8.0 };
+        static readonly double[] South = { 6.5, 7.0, 9.0, 9.0, 7.5, 8.5, 25.0, 25.0, 12.0, 8.0, 8.0 };
+        static readonly double[] North = { 6.5, 7.0, 9.0, 9.0, 7.5, 8.5, 21.0, 21.0, 11.0, 8.0, 8.0 };
 
         /// <summary>The climate's wind at 10 m over the open sea at latitude latDeg (signed, south negative).</summary>
         internal static double AtLatitude(double latDeg)

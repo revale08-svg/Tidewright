@@ -93,18 +93,21 @@ namespace HopelessWater
         {
             if (man == null) return double.NegativeInfinity;
             bool customSea = SheetLakes.HasCustomSeaLevel(man, datumShift);
-            double activeSea = allowSea ? SheetLakes.ActiveSeaLevel(man, manK, datumShift) : double.NaN;
-            if (allowSea && !double.IsNaN(man.SeaRadius) && (man.Ocean(dir) || customSea))
+            double activeSea = SheetLakes.ActiveSeaLevel(man, manK, datumShift);
+            bool seaHere = allowSea && !double.IsNaN(man.SeaRadius)
+                && (man.SeaOwner == 1 || customSea)
+                && (man.Ocean(dir) || (customSea && refRadiusM < man.SeaRadius * manK + datumShift));
+            if (seaHere)
             {
-                double candidate = man.SeaRadius * manK + datumShift;
-                if (!customSea || man.Ocean(dir) || refRadiusM < candidate)
-                    return candidate;
+                return man.SeaRadius * manK + datumShift;
             }
             else if (man.Lakes != null)
             {
                 int lakeIdx = man.LakeAt(dir);
                 if (lakeIdx >= 0 && lakeIdx < man.Lakes.Length)
                 {
+                    if (man.LakeOwner != null && (lakeIdx >= man.LakeOwner.Length || man.LakeOwner[lakeIdx] != 1))
+                        return double.NegativeInfinity;
                     double level = man.Lakes[lakeIdx].Level * manK + datumShift;
                     if (basinLevels != null && planetId != 0L)
                     {
@@ -206,7 +209,7 @@ namespace HopelessWater
                 planetId, planetCentre, refRadiusM,
                 upRef, e1, e2, nearU0, nearV0, farU0, farV0,
                 lakes, manifestFallback,
-                null, 1.0, 0.0, null, hydroRegion);
+                null, 1.0, 0.0, null, hydroRegion, null);
         }
 
         static bool BakeIntoCore(

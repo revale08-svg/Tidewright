@@ -203,13 +203,12 @@ namespace HopelessHydro
                 Vector3 g0 = gravity;
                 if (!Evaluate(ch, st, gravity, v, false, true)) { st.Last = true; st.LastV = v; st.LastA = gravity; st.LastMode = "jetpack"; return; }
                 JetpackSteps++;
-                gravity = st.Out.Accel;
+                var jet = ch.JetpackComp;
+                gravity = SwimModel.JetpackAccel(g0, st.Out, jet != null && jet.DampenersTurnedOn);
                 // 0.6.3 (Revale, measured in his playtest): the suit's dampeners already thrust against the full
                 // gravity, and the swim step had also replaced that gravity with buoyancy -- both cancelled the
-                // weight, and the lift left over threw the swimmer out of the water. With the dampeners on, the
-                // planet's gravity goes back in for them to cancel; what is left is the water's own push.
-                var jet = ch.JetpackComp;
-                if (jet != null && jet.DampenersTurnedOn) gravity += g0;
+                // weight, and the lift left over threw the swimmer out of the water. SwimModel.JetpackAccel: with the dampeners on,
+                // the planet's gravity once, for them to cancel, and the water's drag.
                 st.Last = true; st.LastV = v; st.LastA = gravity; st.LastMode = "water, jetpack";
             }
             catch (Exception ex) { Trip("the jetpack step", ex); }

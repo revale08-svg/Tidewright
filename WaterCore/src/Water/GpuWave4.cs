@@ -52,8 +52,41 @@ namespace HopelessWater
 
         internal const string ShoreCoatStateKey = "RevaleWeather/ShoreCoatState";
         const int OceanMetaPrefixFloats = 7;
-        internal const int OceanMetaFloats = 9;
+        internal const int OceanMetaFloats = 11; // 0..8 legacy prefix+swashPhase01/omega; 9=swashHighWaterM, 10=swashWetness01
         internal static bool OceanShorePublished;
+        internal const float SwashDryTauSeconds = 8.0f; // 6-10 s receding wet-sand/rock gloss decay
+        static double _swashLastTime = double.NaN;
+        static float _swashHighWaterM;
+        static float _swashWetness01;
+        internal static float SwashHighWaterM { get { return _swashHighWaterM; } }
+        internal static float SwashWetness01 { get { return _swashWetness01; } }
+
+        /// <summary>Game-free: update asymmetric swash high-water envelope with instantaneous runup rise and ~8 s
+        /// exponential drying decay so receding waves leave darkened, glossy wet sand/rock/hull bases.</summary>
+        internal static void StepSwashEnvelope(double time, float swashPhase01, float seaState01, float ampProxyM,
+            ref double lastTime, ref float highWaterM, ref float wetness01)
+        {
+            if (double.IsNaN(time) || double.IsInfinity(time)) return;
+            float amp = Math.Max(0.05f, Math.Min(2.0f, ampProxyM));
+            float sea = Math.Max(0f, Math.Min(1f, seaState01));
+            float phi = swashPhase01 * (float)(2.0 * Math.PI);
+            // Fluid Flux asymmetric runup pulse modulated by 3-5 wave-set envelope
+            float phiSkew = phi + 0.42f * (float)Math.Sin(phi);
+            float runupPulse = 0.5f + 0.5f * (float)Math.Cos(phiSkew);
+            float setMod = 0.62f + 0.38f * (0.5f + 0.5f * (float)Math.Sin((float)(time * 0.23009711)));
+            float reachNow = amp * (0.28f + 0.72f * runupPulse * runupPulse) * (0.55f + 0.45f * sea) * setMod;
+            float dt = double.IsNaN(lastTime) ? 0f : (float)(time - lastTime);
+            lastTime = time;
+            if (dt < 0f || dt > 10f) { highWaterM = reachNow; }
+            else if (reachNow >= highWaterM) { highWaterM = reachNow; }
+            else
+            {
+                float decay = (float)Math.Exp(-dt / SwashDryTauSeconds);
+                highWaterM = reachNow + (highWaterM - reachNow) * decay;
+            }
+            float maxReach = Math.Max(0.10f, amp * (0.55f + 0.45f * sea));
+            wetness01 = Math.Max(0f, Math.Min(1f, highWaterM / maxReach));
+        }
 
         internal static void PackDisabled(float[] cb)
         {
@@ -162,7 +195,7 @@ namespace HopelessWater
         }
 
         internal static void FillOceanMeta(float[] meta, long planetId, float stillSeaRadiusM, float ampProxyM, float seaState01,
-            float swashPhase01, float swashOmega)
+            float swashPhase01, float swashOmega, float swashHighWaterM = 0f, float swashWetness01 = 0f)
         {
             if (meta == null || meta.Length < OceanMetaPrefixFloats) return;
             EncodePlanetId(planetId, meta);
@@ -174,10 +207,15 @@ namespace HopelessWater
             else if (seaState01 > 1f) seaState01 = 1f;
             meta[4] = seaState01;
             meta[5] = 1.0f;
-            if (meta.Length >= OceanMetaFloats)
+            if (meta.Length >= 9)
             {
                 meta[7] = swashPhase01;
                 meta[8] = swashOmega;
+            }
+            if (meta.Length >= OceanMetaFloats)
+            {
+                meta[9] = Math.Max(0f, Math.Min(4.0f, swashHighWaterM));
+                meta[10] = Math.Max(0f, Math.Min(1f, swashWetness01));
             }
         }
 
@@ -186,9 +224,13 @@ namespace HopelessWater
             return lake.Waves == null ? 0.2f : (float)(lake.Waves.U10 / 18.0);
         }
 
+        /// <summary>Constant angular frequency (587 cycles / 4096 s) so wind speed changes at high session times
+        /// never jump the wrapped swash phase (M7).</summary>
+        internal const float SwashOmegaConst = 0.90045f;
+
         internal static float SwashOmega(float seaState01)
         {
-            return 0.75f + 0.30f * Math.Max(0f, Math.Min(1f, seaState01));
+            return SwashOmegaConst;
         }
 
         internal static float SwashPhase01(double time, float omega)
@@ -197,6 +239,10 @@ namespace HopelessWater
             float phase = (float)(cycles - Math.Floor(cycles));
             return phase < 1f ? phase : 0f;
         }
+
+        /// <summary>The shore waves' clock: 800 waves in 4096 s, one every 5.12 s (whole waves, so the wrap of the shaders' time is silent).
+        /// GpuShader HW_SHORE_W is the same number. 2026-12-26: 3.5 s, the reference's own, read as too many waves on the owner's flat beaches.</summary>
+        internal const float ShoreWaveOmega = 1.2271846f;
 
         internal static float ShoreCoatStrength(float[] meta)
         {
@@ -308,8 +354,10 @@ namespace HopelessWater
                 sea = 0.25f;
             }
             if (!RenderBus.SupportsSharedResources) { RevokeOceanShore(); return; }
-            float omega = SwashOmega(sea);
-            FillOceanMeta(_oceanMeta, planetId, radius, amp, sea, SwashPhase01(frame.Time, omega), omega);
+            float omega = ShoreWaveOmega;
+            float phase01 = SwashPhase01(frame.Time, omega);
+            StepSwashEnvelope(frame.Time, phase01, sea, amp, ref _swashLastTime, ref _swashHighWaterM, ref _swashWetness01);
+            FillOceanMeta(_oceanMeta, planetId, radius, amp, sea, phase01, omega, _swashHighWaterM, _swashWetness01);
             System.Threading.Thread.MemoryBarrier();
             if (!AllFinite(_oceanMeta)) { RevokeOceanShore(); return; }
             SharedResourceBag.UpdateInPlace(
@@ -328,6 +376,9 @@ namespace HopelessWater
             }
             catch (Exception) { }
             OceanShorePublished = false;
+            _swashLastTime = double.NaN;
+            _swashHighWaterM = 0f;
+            _swashWetness01 = 0f;
         }
 
         internal static void BindBillboards(DeviceContext ctx, IntPtr devicePtr, Vector3D cam, float[] cb)

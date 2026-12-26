@@ -16,6 +16,9 @@ namespace HopelessWater
             internal bool[] Wet, Ring, Band, Cross;
             internal float[] Ground;
             internal int FineBlocks, WetCells, ChangedCount;
+            internal ShoreWaveField PrebuiltShore;
+            internal byte[] GpuGroundBytes, GpuWetBytes, GpuFineIdxBytes, GpuFineAtlasBytes, GpuShoreBytes;
+            internal int GpuFineW, GpuFineRows, GpuGroundIceVersion;
         }
 
         static double ContentAt(Vector3D world, Vector3D corner, Vector3I min, Vector3I size, byte[] content)
@@ -235,6 +238,38 @@ namespace HopelessWater
                 r.Cross[c] = !any && r.Band[c] && ((anyPublished && low < 0f) || anyTuck);
             }
             for (int i = 0; i < r.Wet.Length; i++) if (r.Wet[i]) r.WetCells++;
+            // H7: build ShoreWaveField and pack all GPU tile bytes on the worker thread (zero game-thread hitch).
+            var stage = new SheetLake
+            {
+                Grid = L.Grid,
+                Level = L.Level,
+                Sub = L.Sub,
+                ShorePad = L.ShorePad,
+                Ice = L.Ice,
+                IceVersion = L.IceVersion,
+                Wet = r.Wet,
+                Ring = r.Ring,
+                Band = r.Band,
+                Cross = r.Cross,
+                Ground = r.Ground,
+                FineWet = r.FineWet,
+                FineRing = r.FineRing,
+                FineTuck = r.FineTuck,
+                FineBlock = r.FineBlock,
+                FineAtlas = r.FineAtlas,
+                FineBlocks = r.FineBlocks,
+                WetCells = r.WetCells
+            };
+            stage.RepackGpuAll();
+            r.PrebuiltShore = stage.PrebuiltShore;
+            r.GpuShoreBytes = stage.GpuShoreBytes;
+            r.GpuGroundBytes = stage.GpuGroundBytes;
+            r.GpuWetBytes = stage.GpuWetBytes;
+            r.GpuFineIdxBytes = stage.GpuFineIdxBytes;
+            r.GpuFineAtlasBytes = stage.GpuFineAtlasBytes;
+            r.GpuFineW = stage.GpuFineW;
+            r.GpuFineRows = stage.GpuFineRows;
+            r.GpuGroundIceVersion = stage.GpuGroundIceVersion;
             result = r;
             return true;
         }
@@ -246,8 +281,23 @@ namespace HopelessWater
             lake.FineBlock = r.FineBlock; lake.FineAtlas = r.FineAtlas; lake.FineBlocks = r.FineBlocks;
             lake.Wet = r.Wet; lake.Ring = r.Ring; lake.Band = r.Band; lake.Cross = r.Cross;
             lake.Ground = r.Ground; lake.WetCells = r.WetCells;
-            lake.PrebuiltShore = null;
-            lake.RepackGpuAll();
+            if (r.GpuGroundBytes != null && r.GpuWetBytes != null)
+            {
+                lake.PrebuiltShore = r.PrebuiltShore;
+                lake.GpuShoreBytes = r.GpuShoreBytes;
+                lake.GpuGroundBytes = r.GpuGroundBytes;
+                lake.GpuWetBytes = r.GpuWetBytes;
+                lake.GpuFineIdxBytes = r.GpuFineIdxBytes;
+                lake.GpuFineAtlasBytes = r.GpuFineAtlasBytes;
+                lake.GpuFineW = r.GpuFineW;
+                lake.GpuFineRows = r.GpuFineRows;
+                lake.GpuGroundIceVersion = r.GpuGroundIceVersion;
+            }
+            else
+            {
+                lake.PrebuiltShore = null;
+                lake.RepackGpuAll();
+            }
             lake.TerrainVersion++;
         }
     }

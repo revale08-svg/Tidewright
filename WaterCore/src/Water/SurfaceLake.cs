@@ -103,7 +103,7 @@ namespace HopelessWater
         public byte IceKind; public bool IceSalt; public System.Func<VRageMath.Vector3D, double> MeanAt;
 
         // ---- v0.2.4 prepacked GPU data (built off game thread in PrepareGpuAndShore) ----
-        internal byte[] GpuGroundBytes, GpuWetBytes, GpuFineIdxBytes, GpuFineAtlasBytes;
+        internal byte[] GpuGroundBytes, GpuWetBytes, GpuFineIdxBytes, GpuFineAtlasBytes, GpuShoreBytes;
         internal int GpuFineW, GpuFineRows;
         internal int GpuGroundIceVersion = int.MinValue;
         internal ShoreWaveField PrebuiltShore;
@@ -139,8 +139,9 @@ namespace HopelessWater
         internal void RepackGpuAll()
         {
             if (Grid == null || Ground == null || Wet == null) return;
-            // 1. PrebuiltShore
+            // 1. PrebuiltShore + prepacked R16G16B16A16_Float shore distance/direction map (0 per-frame cost)
             if (PrebuiltShore == null) PrebuiltShore = new ShoreWaveField(this);
+            GpuShoreBytes = PrebuiltShore.HasShore ? PrebuiltShore.PackGpuShoreBytes() : null;
 
             int n = Grid.N;
             int S = Sub;

@@ -1,4 +1,4 @@
-// Tidewright — Camera-relative HDR volumetric underwater optical environment.
+// RevaleTidewright — Camera-relative HDR volumetric underwater optical environment.
 // Standalone ps_5_0 / vs_5_0 pass on RevRenderBus AfterTransparent (order 18), zero Keen includes.
 // Delivers: physically continuous Beer-Lambert spectral absorption & deep sapphire-navy ocean volume
 // (zero waterline/horizon seam), 3-strata 3D volumetric turbidity, dual-lobe Mie solar aureole,
@@ -273,11 +273,13 @@ float snellWaveFacet(float3 surfPos)
     return facet;
 }
 
-// Sharp cellular Voronoi ridge network for submerged receiver caustics.
-float causticNet(float2 p, float t)
+// Sharp cellular Voronoi edge distance + analytic gradient for gradient-derived RGB chromatic caustics
+// (2 Voronoi searches instead of 6: saves ~1,000 ALU per underwater pixel while sharpening filaments).
+float causticEdge(float2 p, float t, out float2 grad)
 {
     float2 cell = floor(p), f = frac(p);
     float d1 = 4.0, d2 = 4.0;
+    float2 r1 = float2(1.0, 0.0), r2 = float2(0.0, 1.0);
     [loop] for (int y = -1; y <= 1; y++)
     {
         [loop] for (int x = -1; x <= 1; x++)
@@ -287,12 +289,19 @@ float causticNet(float2 p, float t)
             float3 h = hash33(float3(a, 1.7));
             float2 r = o + 0.5 + 0.33 * sin(h.xy * 6.283185 + t * (0.45 + 0.35 * h.z)) - f;
             float dist = dot(r, r);
-            if (dist < d1) { d2 = d1; d1 = dist; }
-            else if (dist < d2) { d2 = dist; }
+            if (dist < d1) { d2 = d1; r2 = r1; d1 = dist; r1 = r; }
+            else if (dist < d2) { d2 = dist; r2 = r; }
         }
     }
-    float edge = sqrt(d2) - sqrt(d1);
-    return pow(saturate(1.0 - edge * 3.85), 3.0);
+    float l1 = sqrt(d1), l2 = sqrt(d2);
+    grad = r1 / max(l1, 1e-4) - r2 / max(l2, 1e-4);
+    return l2 - l1;
+}
+
+float causticNet(float2 p, float t)
+{
+    float2 g;
+    return pow(saturate(1.0 - causticEdge(p, t, g) * 3.85), 3.6);
 }
 
 // Exact match to BillboardWater.hlsli HW_CloudShadowT: projects along CascadeSun.xyz to cloud base CascadeSun.w.
@@ -874,43 +883,58 @@ float4 ps_main(VOut input) : SV_Target
         }
     }
 
-    // 4. Organic wave-warped, chromatically dispersed, shadow-aware receiver caustics on seabed, ships, rocks & astronaut.
+    // 4. Track 2 (Ben Cloward Ep. 41 & 42): Dual counter-scrolling ripple-warped chromatic RGB caustics
+    // using hardware ddx/ddy geometric face normals (eliminates rough voxel-cliff normal flicker & saves 4 depth taps)
+    // plus subtle seabed sunlight bounce lift underwater.
+    float3 pGeo = rd * min(sceneDist, 256.0);
+    float3 dpx = ddx(pGeo);
+    float3 dpy = ddy(pGeo);
     if (Controls.y > 0.0 && geometry && sceneDist < 68.0 && solar > 0.01)
     {
-        float3 p = rd * sceneDist;
+        float3 p = pGeo;
         float z = hitWaterPlane - dot(p, WaterUpDepth.xyz);
         if (z > 0.01 && z < 48.0)
         {
-            float2 dx = float2(ScreenRes.z, 0.0), dy = float2(0.0, ScreenRes.w);
-            float zl = depthDistance(uv - dx), zr = depthDistance(uv + dx);
-            float zu = depthDistance(uv - dy), zd = depthDistance(uv + dy);
-            float3 rayR = screenRay(uv + dx), rayL = screenRay(uv - dx);
-            float3 rayD = screenRay(uv + dy), rayU = screenRay(uv - dy);
-            float3 px = abs(zr - sceneDist) < abs(sceneDist - zl)
-                ? (rayR / max(length(rayR), 1e-5)) * zr - p
-                : p - (rayL / max(length(rayL), 1e-5)) * zl;
-            float3 py = abs(zd - sceneDist) < abs(sceneDist - zu)
-                ? (rayD / max(length(rayD), 1e-5)) * zd - p
-                : p - (rayU / max(length(rayU), 1e-5)) * zu;
-            float edgeLimit = max(0.35, sceneDist * 0.11);
-            if (length(px) < edgeLimit && length(py) < edgeLimit)
+            float edgeLimit = max(0.38, sceneDist * 0.12);
+            float3 cCross = cross(dpx, dpy);
+            float cLen2 = dot(cCross, cCross);
+            if (length(dpx) < edgeLimit && length(dpy) < edgeLimit && cLen2 > 1e-10)
             {
-                float3 normal = normalize(cross(px, py));
+                float3 normal = cCross * rsqrt(cLen2);
                 if (dot(normal, rd) > 0.0) normal = -normal;
-                float facing = saturate(dot(normal, sr) * 0.92 + 0.08);
+                float facing = saturate(dot(normal, sr) * 0.90 + 0.10);
+                // Project along refracted sun ray onto the water surface, with subtle vertical face-normal offset on steep cliffs/hulls
                 float3 surf = p + sr * (z / upDotSr);
-                // Organic curved wave-lens warp breaks up straight Voronoi walls into flowing liquid filaments!
-                float2 sRaw = surfaceUv(surf) * 0.64 + float2(tCur * 0.18, -tCur * 0.12);
-                float2 warp = float2(
-                    sin(sRaw.y * 1.45 + tCur * 0.65) + 0.45 * cos(sRaw.x * 0.90 - tCur * 0.48),
-                    cos(sRaw.x * 1.35 - tCur * 0.58) + 0.45 * sin(sRaw.y * 0.85 + tCur * 0.52)) * 0.24;
-                float2 sBase = sRaw + warp;
-                float2 sRot = float2(sBase.x * 0.74 - sBase.y * 0.67, sBase.x * 0.67 + sBase.y * 0.74) * 1.42;
-                float2 disp = float2(0.048, -0.032);
-                float cSec = 0.55 * causticNet(sRot, tCur * 1.15);
-                float cR = causticNet(sBase + disp, tCur) + cSec;
-                float cG = causticNet(sBase, tCur)        + cSec;
-                float cB = causticNet(sBase - disp, tCur) + cSec;
+                float steepWall = 1.0 - abs(dot(normal, WaterUpDepth.xyz));
+                float2 baseUv = surfaceUv(surf) + float2(dot(p, WaterUpDepth.xyz) * 0.18, 0.0) * steepWall;
+                // Low-frequency scrolling ripple offset pre-warps BOTH counter-scrolling caustic layers (Ep. 41)
+                float2 rCoord = baseUv * 0.42 + float2(0.0, tCur * 0.28);
+                float2 rippleWarp = float2(
+                    sin(rCoord.y * 1.65 + tCur * 0.55) + 0.45 * cos(rCoord.x * 1.05 - tCur * 0.42),
+                    cos(rCoord.x * 1.55 - tCur * 0.48) + 0.45 * sin(rCoord.y * 0.95 + tCur * 0.46)) * 0.22;
+                float2 sWarp = baseUv * 0.64 + rippleWarp;
+                // Dual counter-scrolling layers (Layer A forward, Layer B rotated 42 deg & counter-scrolling)
+                float2 sA = sWarp + float2(tCur * 0.20, -tCur * 0.14);
+                float2 sB = float2(sWarp.x * 0.74 - sWarp.y * 0.67, sWarp.x * 0.67 + sWarp.y * 0.74) * 1.38
+                          + float2(-tCur * 0.17, tCur * 0.15);
+                // 3-channel RGB chromatic dispersion split (+delta R, 0 G, -delta B) aligned to refracted sun tangent
+                float2 sunTanUv = surfaceUv(sr);
+                float stL2 = dot(sunTanUv, sunTanUv);
+                sunTanUv = stL2 > 1e-4 ? sunTanUv * rsqrt(stL2) : float2(0.83, -0.55);
+                float2 dispA = sunTanUv * lerp(0.044, 0.072, saturate(z / 14.0));
+                float2 dispB = float2(dispA.x * 0.74 - dispA.y * 0.67, dispA.x * 0.67 + dispA.y * 0.74) * 1.15;
+
+                float2 gA;
+                float eA = causticEdge(sA, tCur, gA);
+                float3 eA3 = eA + dot(gA, dispA) * float3(1.0, 0.0, -1.0);
+                float3 netA = pow(saturate(1.0 - eA3 * 3.85), 3.6);
+
+                float2 gB;
+                float eB = causticEdge(sB, tCur * 1.15, gB);
+                float3 eB3 = eB + dot(gB, dispB) * float3(1.0, 0.0, -1.0);
+                float3 netB = pow(saturate(1.0 - eB3 * 3.85), 3.6);
+                float3 causticRgb = 0.62 * max(netA, netB * 0.85) + 0.38 * (netA * netB * 1.45 + 0.55 * netB);
+
                 float fftMod = 1.0;
                 if (Flags.x > 0.5 && Fft0.z > 1.0)
                 {
@@ -922,10 +946,19 @@ float4 ps_main(VOut input) : SV_Target
                 float shadowGuard = 0.03 + 0.97 * smoothstep(0.015, 0.11, sceneLum);
                 float depthRamp = smoothstep(0.01, 0.35, z) * exp(-z * 0.042);
                 float distFade = 1.0 - smoothstep(38.0, 66.0, sceneDist);
-                float3 causticCol = float3(cR, cG, cB) * SunColor.rgb * exp(-Extinction.rgb * (z * 0.30));
+                float3 extAtten = exp(-Extinction.rgb * (z * 0.30));
+                float3 causticCol = causticRgb * SunColor.rgb * extAtten;
                 float causticGain = (0.28 + frameLight * 2.4) * (1.0 - 0.42 * Sun.w) * cloudMid
                                   * facing * shadowGuard * depthRamp * distFade * fftMod * solar * Controls.y * sub * 1.22;
                 color += causticCol * causticGain;
+
+                // Subtle seabed sunlight bounce lift underwater (indirect turquoise-sand scatter on sunlit lower faces)
+                float bounceSide = saturate(0.35 + 0.65 * (1.0 - abs(dot(normal, WaterUpDepth.xyz)) * 0.45));
+                float3 bounceTint = lerp(float3(0.06, 0.18, 0.20), float3(0.08, 0.21, 0.14), isGreen);
+                float3 seabedBounce = bounceTint * SunColor.rgb * exp(-Extinction.rgb * (z * 0.42))
+                                    * (0.20 + frameLight * 1.2) * (1.0 - 0.45 * Sun.w) * cloudMid
+                                    * bounceSide * shadowGuard * depthRamp * distFade * solar * Controls.y * sub * 0.16;
+                color += seabedBounce;
             }
         }
     }

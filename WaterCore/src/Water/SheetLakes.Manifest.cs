@@ -179,7 +179,7 @@ namespace HopelessWater
         }
 
         /// <summary>The still level where no tile is built. Waves are 0. A ship the camera has left still floats.</summary>
-        internal static bool Still(Vector3D p, out WaterSample s, bool allowSea = true)
+        internal static bool Still(Vector3D p, out WaterSample s, bool allowSea = true, bool allowCoarseLakes = false)
         {
             s = new WaterSample { Body = -2 };
             var surf = _surf; var m = _man;
@@ -190,21 +190,23 @@ namespace HopelessWater
             Vector3D dir = rel / r;
             double shift = DatumShift();
             bool customSea = HasCustomSeaLevel(m, shift);
-            double activeSea = allowSea ? ActiveSeaLevel(m, _manK, shift) : double.NaN;
+            double activeSea = ActiveSeaLevel(m, _manK, shift);
             double level = double.NaN;
             string name = null;
             int bodyIdx = -2;
             byte liq = 0;
-            if (allowSea && !double.IsNaN(m.SeaRadius) && (m.Ocean(dir) || customSea))
+            if (allowSea && !double.IsNaN(m.SeaRadius) && (m.SeaOwner == 1 || customSea) && (m.Ocean(dir) || customSea))
             {
                 double candidate = m.SeaRadius * _manK + shift;
                 if (!customSea || m.Ocean(dir) || r < candidate) { level = candidate; name = "sea"; bodyIdx = -1; liq = m.SeaKind; }
             }
-            else if (m.Lakes != null)
+            else if (allowCoarseLakes && m.Lakes != null)
             {
                 int L = m.LakeAt(dir);
                 if (L >= 0 && L < m.Lakes.Length)
                 {
+                    if (m.LakeOwner != null && (L >= m.LakeOwner.Length || m.LakeOwner[L] != 1)) return false;
+                    if (!(m.Lakes[L].Area > 0)) return false;
                     level = m.Lakes[L].Level * _manK + shift; name = "lake"; bodyIdx = L;
                     liq = BodyLiquid(m, L);
                     if (!BasinLevel(L, ref level)) return false;

@@ -460,6 +460,10 @@ static float4 HW_StormIn = float4(0, 0, 0, 0);
 // clock (FftSea.TauWhitecap: 3 s e-folding, longer where the patch is solid). -1 (everywhere else): the active caps come from
 // HW_StormScores as before.
 static float HW_CrestFoamIn = -1;
+// 2026-12-26: how hard the drawn sea is pinched here, in standard deviations of the whole field (FftSea.CrestInv). Read only with the above.
+static float HW_CrestScoreIn = 0;
+// 2026-12-26 the shore's plunging breaker at this pixel (GpuShader HW_BreakerState): metres seaward of its crest line, its height (0: none), thrown, collapsed
+static float4 HW_BreakIn = 0;
 
 // A whitecap is a short-lived patch on a crest, not the entire crest line.
 // 0.5.94: on the Fourier sea the patches stretch across the wind, along a typical crest.
@@ -513,8 +517,17 @@ static float3 HW_WakeFlowWorld = 0;
 Texture2D<float4> HW_FoamTex : register(t51);
 SamplerState HW_LeanSampler : register(s12); // shared with the GPU sea's LEAN moments
 static float HW_SwashPhase = -1.0;             // radians, set from the same clock as OceanShoreState
+static float HW_SwashSet = 0.0;                // H2: continuous sin(time * 0.23009711) wave-set envelope (wrap-free)
 static float4 HW_ShoreFoamDelta = 0;
 static float HW_ShoreLace = 0.5;
+static float2 HW_ShoreSmIn = float2(0.0, -1.0); // the shore waves' phase in space at this pixel (GpuShader HW_ShorePhase); y < 0: unknown
+static float3 HW_UnfoldW = float3(0, 0, 0);     // from this pixel to where its water rests (m): a breaker's fold
+static float HW_ShoreDistIn = -1.0;            // Track 1: tile-baked smoothed shore distance (m) from t113 (<0 fallback to zM)
+static float3 HW_ShoreInwardW = float3(0, 0, 0); // Track 1: world-space unit shore-inward vector from t113
+static float3 HW_ShoreSlopeW = float3(0, 0, 0);  // Track 1: world-space fine rock gradient (FluidNinja deflection)
+static float2 HW_ShoreDirP = float2(1, 0);       // Track 1: shore-inward unit dir in (windS, sideS) plane
+static float2 HW_ShoreSlopeP = float2(0, 0);     // Track 1: rock gradient in (windS, sideS) plane
+static float HW_WindwardIn = 0.75;               // Track 1: EasyWaterscape windward mask (0=sheltered leeward, 1=exposed windward)
 #ifdef HW_GPU_SURFACE
 static float HW_WetCover = 1.0;
 #endif
@@ -817,7 +830,8 @@ float HW_StormFoamCover(float2 p, float h, float t, float footprint)
     // The near water is the look. The mean stays a dusting, and the hand-over starts further out.
     far = min(far, 0.16);
     float toFar = smoothstep(12.0, 64.0, footprint);
-    float2 s = HW_StormScores(p, h, t);
+    float2 s = 0;
+    [branch] if (HW_CrestFoamIn < 0) s = HW_StormScores(p, h, t);   // rc3: the Fourier sea never reads the noise scores (10 noise fields a pixel)
     float active = HW_CrestFoamIn >= 0 ? HW_CrestFoamIn : smoothstep(HW_StormIn.z - .02, HW_StormIn.z + .02, s.x);
     // 2026-11-12 the gale lace (qs stretched to 100 m across) was painting parallel rails in every gap between caps.
     // The Fourier field already keeps the foam a crest leaves. The rails stay for a lake, which has no field.
@@ -830,6 +844,43 @@ float HW_StormFoamCover(float2 p, float h, float t, float footprint)
         cover *= smoothstep(0.06, 0.18, cover);
     }
     return cover;
+}
+
+// 2026-12-26 THE SEA'S WHITE. rc3 whitened wherever a smooth cover said so, and the cover was wrong in a light wind: slabs. The white now
+// sits where the drawn surface itself is pinched (HW_CrestScoreIn: the Fourier field's compression in standard deviations, down to the
+// finest cascade), so a cap is as narrow as its crest and runs along it. Behind it the simulated foam (HW_CrestFoamIn) leaves thin veins.
+// Off-white and see-through: bubbles a few centimetres deep, not paint. x: opacity, y: how thick (its brightness).
+float2 HW_CrestLace(float2 p, float t, float score, float resid, float u10, float footprint, bool textured)
+{
+    // the level a crest must pass: 0.6 % of the sea at 5 m/s, 2.5 % at 8, 7 % at 12 and up (a visible cap is wider than Monahan's)
+    float level = max(1.55, 3.30 - 0.150 * u10);
+    // a wider pixel sees a smoother field: lower the level with it, so far caps stay instead of stopping at a ring round the camera
+    level *= lerp(1.0, 0.62, smoothstep(0.25, 5.0, footprint));
+    float group = HW_Noise(p * float2(0.021, 0.034) + float2(-0.012 * u10 * t * 0.034, 5.3)) - 0.5;    // breakers come in sets: moves the level, draws no edge
+    level -= 0.55 * group;
+    // the foam a crest leaves spreads round it: it starts a little under the level, thin, and only the hardest pinch is white. A hard start drew
+    // white specks a hand wide, scattered like paper.
+    float crest = smoothstep(level - 0.55, level + 1.45, score);
+    float trail = saturate(resid * 2.2) * smoothstep(3.5, 7.0, u10);
+    float2 outv = 0.0;
+    [branch] if (crest + trail > 0.01)
+    {
+        float2 q = p - float2(max(0.12, 0.03 * u10) * t, 0.05 * t);
+        float lod = max(0.0, log2(max(footprint * 512.0 / 4.2, 1.0)) - 0.6);
+        float4 a = HW_FoamTap(float2(0.951 * q.x - 0.309 * q.y, 0.309 * q.x + 0.951 * q.y) * float2(0.34, 0.52), lod + 1.0, textured);
+        float4 b = HW_FoamTap(float2(0.829 * q.x + 0.559 * q.y, -0.559 * q.x + 0.829 * q.y) * float2(0.93, 1.37) + 0.37, lod + 2.4, textured);
+        float vein = 0.58 * a.a + 0.42 * b.a;
+        float w = lerp(0.07, 0.30, smoothstep(0.03, 0.8, footprint));
+        float cutC = lerp(0.74, 0.10, crest), cutT = lerp(0.97, 0.66, trail);
+        float body = smoothstep(cutC - 1.6 * w, cutC + 1.6 * w, vein) * smoothstep(0.02, 0.55, crest);
+        float vane = smoothstep(cutT - 0.5 * w, cutT + w, vein) * smoothstep(0.0, 0.12, trail);
+        outv.x = max(body * lerp(0.16, 0.74, crest), vane * 0.30);
+        // a fresh breeze's caps are thin and see-through; the white ones belong to a stiff wind (Monahan: 0.3 % of the sea at 7 m/s, 1.4 % at 11)
+        float stiff = smoothstep(5.5, 11.5, u10);
+        outv.x *= lerp(0.30, 1.0, stiff);
+        outv.y = lerp(0.45, 1.0, stiff) * body * smoothstep(0.1, 0.9, crest) * lerp(0.55, 1.0, b.r);
+    }
+    return outv;
 }
 
 // The painted turquoise on crest tops is out. It was a flat transmission colour (0.02, 0.30, 0.26) added on the
@@ -883,7 +934,26 @@ float2 HW_ScrollNormals(float2 parcel, float footprint, float t, bool windAdvect
         float2 slopeB = windAdvected ? float2(.82 * nB.x + .57 * nB.y, -.57 * nB.x + .82 * nB.y) : nB.xy;
         slope += fadeB * slopeB / max(nB.z, .45);
     }
-    return (windAdvected ? .21 * windAmp : .14 * (u10 > 0 ? lerp(0.12, 1.0, smoothstep(0.35, 3.2, u10)) : 1.0)) * slope;
+    // rc3: on the Fourier sea two more octaves of the same maps -- 0.9 m capillaries by the eye, 13 m chop that keeps mid-range faces
+    // faceted -- each gone before a pixel covers it. Cox-Munk's slope at this wind sets the gain; under 4 m/s nothing changes.
+    float seaWind = windAdvected && HW_CrestFoamIn >= 0.0 ? smoothstep(3.0, 9.0, u10) : 0.0;
+    [branch] if (seaWind > 0.0)
+    {
+        float fadeC = 1.0 - smoothstep(.03, .13, footprint), fadeD = 1.0 - smoothstep(.40, 1.6, footprint);
+        [branch] if (fadeC > 0.0)
+        {
+            float3 nC = TextureAtlas.SampleLevel(LinearSampler, HW_AtlasUv(frac(float2(.94 * a.x + .34 * a.y, -.34 * a.x + .94 * a.y) * 1.13), 1.0),
+                clamp(log2(max(footprint * 1.13 * 480.0, 1.0)) - .5, 0.0, 5.0)).rgb * 2.0 - 1.0;
+            slope += (0.70 * seaWind * fadeC) * float2(.94 * nC.x - .34 * nC.y, .34 * nC.x + .94 * nC.y) / max(nC.z, .45);
+        }
+        [branch] if (fadeD > 0.0)
+        {
+            float3 nD = TextureAtlas.SampleLevel(LinearSampler, HW_AtlasUv(frac(b * float2(.082, .067) + float2(.61, .23)), 0.0),
+                clamp(log2(max(footprint * .075 * 480.0, 1.0)) - .9, 0.0, 5.0)).rgb * 2.0 - 1.0;
+            slope += (1.30 * seaWind * fadeD) * nD.xy / max(nD.z, .45);
+        }
+    }
+    return (windAdvected ? lerp(.21, .46, seaWind) * windAmp : .14 * (u10 > 0 ? lerp(0.12, 1.0, smoothstep(0.35, 3.2, u10)) : 1.0)) * slope;
 }
 
 float2 HW_ScrollNormals(float2 parcel, float footprint, float t)
@@ -1293,6 +1363,53 @@ float3 HW_SampleOctaEnvMip(float3 dir, float mip)
 
 float3 HW_SampleOctaEnv(float3 dir) { return HW_SampleOctaEnvMip(dir, 0.0); }
 
+// Track 3 (EasyWaterscape): cheap 2D swirly current breakup + travelling wind-gust roughness patches
+// to break high-altitude ocean tiling repetition (explicitly 2D for perf; M9 early-out on near pixels;
+// gated off on calm inland lakes to preserve v0.2.27 RainLight fixes).
+float2 HW_MacroSurfaceLife(float2 p, float t, float u10, float calm01, float footprint, out float gustVar)
+{
+    gustVar = 0.0;
+    if (footprint <= 0.04) return float2(0.0, 0.0);
+    float windW = smoothstep(0.35, 3.2, u10) * calm01;
+    if (windW <= 0.01) return float2(0.0, 0.0);
+    // Swirly 2D current curl (non-repeating macro eddies at ~55-140 m wavelength)
+    float2 qCurr = p * 0.011 + float2(-t * 0.018, t * 0.011);
+    float c0 = HW_Noise(qCurr);
+    float cx = HW_Noise(qCurr + float2(0.12, 0.0));
+    float cy = HW_Noise(qCurr + float2(0.0, 0.12));
+    float2 curl = float2(cy - c0, -(cx - c0));
+    // Travelling wind-gust patches advecting downwind (modulate micro-roughness across 45-160 m bands)
+    float2 qGust = float2(p.x * 0.0085 - t * lerp(0.03, 0.11, saturate(u10 / 16.0)), p.y * 0.021 + t * 0.012);
+    float g0 = HW_Noise(qGust + curl * 1.4);
+    float g1 = HW_Noise(qGust * 2.15 + float2(5.7, -3.1));
+    float gust = smoothstep(0.28, 0.76, 0.65 * g0 + 0.35 * g1);
+    float macroFade = smoothstep(0.06, 0.42, footprint) * (1.0 - smoothstep(6.0, 22.0, footprint));
+    gustVar = gust * lerp(0.0035, 0.022, saturate(u10 / 14.0)) * windW * smoothstep(0.04, 0.32, footprint);
+    return curl * (0.42 * windW * macroFade * (0.50 + 0.50 * gust));
+}
+
+// Track 3 (Acerola / Atlas / Horvath): 4-term physical crest SSS
+// (k1 thin-crest backlit transmission, k2 view-grazing forward scatter, k3 trough diffuse, k4 foam-coupled aerated bubbles).
+float3 HW_AcerolaCrestSSS(float3 N, float3 V, float3 L, float3 up, float meshHeight, float zM, float foam, float footprint)
+{
+    // rc3: measured against the drawn sea's own standard deviation, or on a 3 m sea every face above the mean glowed.
+    float seaS = max(HW_StormIn.y, 0.0);
+    float H = max(0.0, meshHeight - max(0.04, 0.45 * seaS)) / max(1.0, 3.2 * seaS);
+    float hNorm = saturate(H / 0.32);
+    float nl = saturate(dot(N, L));
+    float nv = saturate(dot(V, N));
+    float lvBack = pow(saturate(dot(L, -V)), 4.0);
+    float thinCrest = pow(saturate(0.5 - 0.5 * dot(N, L)), 3.0);
+    float k1 = 6.2 * hNorm * lvBack * thinCrest;
+    float k2 = 0.32 * (nv * nv) * saturate(H / 0.42) * saturate(dot(up, L) * 1.4);
+    float k3 = 0.18 * nl * saturate(H / 0.48);
+    float k4 = 0.46 * saturate(foam) * saturate(dot(up, L) + 0.15);
+    float3 scatterCol = lerp(float3(0.012, 0.36, 0.33), float3(0.035, 0.46, 0.29), saturate((12.0 - zM) / 10.5));
+    float3 bubbleCol = float3(0.12, 0.48, 0.42);
+    float vis = 1.0 - smoothstep(0.35, 0.85, footprint);
+    return ((k1 + k2 + k3) * scatterCol + k4 * bubbleCol) * vis * exp(-HW_SIG_DEEP * max(meshHeight, 0.0));
+}
+
 float HW_SurfaceRoughness(float pixelVar)
 {
     return saturate(sqrt(max(pixelVar, 1e-4)) * 2.2);
@@ -1525,30 +1642,119 @@ float3 HW_SceneBed(float zM, float2 uv)
 }
 #endif
 
+static const float HW_SHORE_W = 1.2271846;       // rad/s: a shore wave every 5.12 s (GpuWave4.ShoreWaveOmega)
+static const float HW_SHORE_K = 16.0;            // rad per sqrt(m): how closely the crests stand toward the shore (GpuShader HW_BreakerState has the why)
 float HW_CellularShore(float zM, float2 p, float phase, float zMFw, float cliffW, float surgeCue, float footprint, bool textured, out float lace)
 {
-    // Continuously advect the shore warp and wrap-tiled cellular foam with phase so shoreline lace
-    // drifts and breathes organically instead of rocking in place as a static decal (single tap).
-    float warp = (HW_Noise(p * 0.42 + float2(phase * 0.09, -phase * 0.06)) - 0.5) * 1.35;
-    // Phase span across zM = 0..1.65 m is 3.6 * (1.315 - 0.283) = 3.71 rad (< 2*pi):
-    // mathematically prevents a second concentric underwater foam ring over submerged ledges.
-    float phi = 3.6 * sqrt(max(zM, 0.0) + 0.08) - phase + warp + 3.6;
-    float bore = smoothstep(0.42, 0.90, cos(phi));
-    float retreat = smoothstep(0.10, 0.84, cos(phi + 1.35)) * (1.0 - bore);
-    float2 shoreUv = (p - float2(0.42, 0.26) * phase + float2(0.28 * sin(phase), 0.18 * cos(phase))) / 7.0;
-    float4 cells = HW_FoamTap(shoreUv, HW_FoamMip(footprint), textured);
-    lace = cells.a;
-    float laceMask = smoothstep(0.54, 0.78, lerp(cells.a, cells.g, 0.18));
-    float white = lerp(0.32, 1.0, smoothstep(0.22, 0.72, lerp(cells.r, cells.g, 0.25)));
+    // Track 1 (Fluid Flux 2.0 Coastline + EasyWaterscape CoastMaker + FluidNinja Rock Deflection):
+    // Asymmetric shoaling/breaking profile + 3-5 wave-set grouping + windward/leeward masking +
+    // 2-phase velocity-advected cellular foam lace (dense shoreward roller + stretched receding glassy backwash).
+    // Dissolve cleanly by 1.65 m vertical depth so submerged rock shelves (>= 1.9 m) NEVER spawn offshore foam rings.
+    float brkW = smoothstep(0.03, 0.16, HW_BreakIn.y);
+    float outer = max(1.0 - smoothstep(0.60, 1.65, zM), brkW * (1.0 - smoothstep(2.2, 3.1, zM)));
     float lip = 1.0 - smoothstep(0.14, 0.58, zM);
-    // Dissolve cleanly by 1.65 m vertical depth so submerged rock shelves never spawn offshore foam rings.
-    float outer = 1.0 - smoothstep(0.60, 1.65, zM);
-    float beach = outer * (bore * lerp(laceMask, white, 0.75) * 0.74 + retreat * laceMask * 0.42) + lip * lerp(laceMask, white, 0.20) * 0.30;
-    float wallFactor = max(cliffW, smoothstep(0.35, 1.10, zMFw));
-    float impact = saturate(0.48 + 0.37 * cos(phase + warp) + 0.23 * surgeCue);
-    float collar = lip * lerp(laceMask, white, impact) + (1.0 - lip) * outer * laceMask * (1.0 - impact) * 0.34;
     float visibility = 1.0 - smoothstep(0.30, 0.95, max(zMFw * 0.4, footprint));
-    return saturate(lerp(beach, collar, wallFactor) * visibility * smoothstep(0.015, 0.10, zM));
+    float zGate = HW_ShoreSmIn.y > 0.0 ? smoothstep(0.001, 0.007, zM) : smoothstep(0.006, 0.040, zM);
+    if (outer * visibility * zGate <= 1e-4 && lip * visibility * zGate <= 1e-4) { lace = 0.5; return 0.0; }
+
+    // FluidNinja rock/obstacle tangential deflection around steep shore gradients (HW_ShoreSlopeP)
+    float2 flowDir = dot(HW_ShoreDirP, HW_ShoreDirP) > 1e-4 ? normalize(HW_ShoreDirP) : float2(1.0, 0.0);
+    float slopeLen2 = dot(HW_ShoreSlopeP, HW_ShoreSlopeP);
+    if (slopeLen2 > 0.12)
+    {
+        float slopeLen = sqrt(slopeLen2);
+        float2 rockN = HW_ShoreSlopeP / slopeLen;
+        float2 tang = float2(-rockN.y, rockN.x);
+        if (dot(flowDir, tang) < 0.0) tang = -tang;
+        float deflectW = smoothstep(0.35, 1.20, slopeLen) * 0.72;
+        flowDir = normalize(lerp(flowDir, tang, deflectW));
+    }
+    float2 sideDir = float2(-flowDir.y, flowDir.x);
+
+    // H2: wrap-free periodic warp (zero jump at 2*pi swash phase wrap)
+    float warp = (HW_Noise(p * 0.36 + 0.35 * float2(cos(phase), sin(phase))) - 0.5) * 1.15;
+    bool known = HW_ShoreSmIn.y > 0.0;
+    float shoalDepth = HW_ShoreDistIn >= 0.0 ? lerp(zM, min(zM, max(0.0, HW_ShoreDistIn * 0.12)), 0.40) : zM;
+    // H5: +phase propagates shore bores SHOREWARD (depth decreases as phase advances); even -(1-cos) adds true front/back asymmetry.
+    // Phase span across zM = 0..1.65 m stays < 2*pi (prevents secondary concentric underwater shelf rings).
+    float phi = known ? HW_ShoreSmIn.x + phase + 0.30 * warp : HW_SHORE_K * sqrt(max(shoalDepth, 0.0) + 0.08) + phase + warp - 0.52;
+    float phiSkew = phi + 0.48 * sin(phi) + 0.16 * sin(2.0 * phi) - 0.42 * (1.0 - cos(phi));
+    // Natural 3-5 wave-set grouping (continuous wrap-free HW_SwashSet) + EasyWaterscape windward/leeward sheltering mask.
+    float setEnv = lerp(0.58, 1.0, 0.5 + 0.5 * HW_SwashSet);
+    float windMask = lerp(0.28, 1.0, saturate(HW_WindwardIn));
+    float crestCos = cos(phiSkew);
+    // rc3: how long ago the bore passed this point, 0 at its lip to 1 as the next one arrives. The wrap falls on the lip itself,
+    // which is solid white, and frac() of a 2*pi multiple is continuous, so there is no pop.
+    float sinceBore = frac(phiSkew / 6.2831853);
+    if (known) sinceBore = lerp(0.62, sinceBore, smoothstep(0.05, 0.20, zM));
+    float lipW = smoothstep(0.80, 0.985, crestCos) * (known ? smoothstep(0.05, 0.20, zM) : 1.0);      // the thin sheet's white is its edge (swashEdge)
+    [branch] if (brkW > 0.0)
+    {
+        // the drawn breaker decides: white where its lip has been thrown and where it has fallen, threads in the metres behind it, clear in front
+        float sb = HW_BreakIn.x, Hb = HW_BreakIn.y, P = HW_BreakIn.z, B = HW_BreakIn.w;
+        float edgeN = HW_Noise(p * 1.7 + 0.6 * phase) - 0.5;
+        float lipB = exp(-pow((sb + 0.25 * Hb * edgeN) / (0.34 * Hb + 0.05), 2.0)) * smoothstep(0.35, 0.95, P);
+        float churn = B * exp(-pow((sb + (0.35 + 0.8 * edgeN) * Hb) / (0.85 * Hb + 0.10), 2.0));
+        float splash = P * (1.0 - P) * 4.0 * exp(-pow((sb - 0.5 * Hb) / (1.5 * Hb + 0.10), 2.0)) * 0.75;     // the patch where it has just opened, thrown back over the crest
+        float face = smoothstep(0.55, 0.95, P) * smoothstep(-1.5 * Hb, -0.5 * Hb, sb) * (1.0 - smoothstep(-0.05 * Hb, 0.25 * Hb, sb));   // the falling front is aerated all over
+        lipW = lerp(lipW, saturate(max(max(max(lipB, splash), 0.92 * face) * (1.0 - 0.6 * B), churn)), brkW);
+        float gone = sb > 0.0 ? 0.10 + 0.82 * saturate(sb / 4.5) + 0.30 * (1.0 - smoothstep(0.45, 1.0, P)) : 0.62 + 0.3 * saturate(-sb / 4.0);
+        sinceBore = lerp(sinceBore, saturate(gone), brkW);
+    }
+
+    // H2 + H3: dual phase-blended flow-map taps along +/-flowDir (zero 2*pi pop, zero dot(p, flowDir) curved-shore shear)
+    // The tile is drawn out in the FIXED wind frame (never per-pixel flowDir): threads, not round cells.
+    float foamLod = max(0.0, HW_FoamMip(footprint) - 0.35);
+    float a0 = frac(phase / 6.2831853), a1 = frac(a0 + 0.5), w0 = 1.0 - abs(2.0 * a0 - 1.0);
+    // 2026-12-26 THE FOAM RIDES THE WATER (the owner: it ran up the beach while the water drew back). A particle under a passing wave goes
+    // forward under the crest and back under the trough; at the waterline it goes up with the sheet and down with it. One swing a wave, so it
+    // closes on itself; the two taps only trade places slowly, neither has a drift of its own.
+    // never so far that neighbours cross: the swing is held to 0.4 of a wave's length over 2 pi (the phase tells how far out this is)
+    float reachM = known ? lerp(1.10, 0.33 * (max(HW_ShoreSmIn.x, 0.0) / 7.156 + 0.99), smoothstep(-0.6, 0.6, HW_ShoreSmIn.x)) : 0.5;
+    float swing = reachM * lerp(0.75 * sin(phi), cos(phi) - 0.25 * cos(2.0 * phi), 1.0 - smoothstep(0.05, 0.45, zM));
+    float2 r0 = flowDir * swing, r1 = r0 + float2(3.71, 1.93);
+    float2 tile = float2(0.205, 0.315);
+    float4 cellsRun = lerp(HW_FoamTap((p - r1) * tile + 0.37, foamLod, textured),
+                           HW_FoamTap((p - r0) * tile, foamLod, textured), w0);
+    // the threads' own fine structure, near the eye only
+    float4 cellsFine = cellsRun;
+    [branch] if (footprint < 0.16)
+        cellsFine = lerp(HW_FoamTap((p - 0.6 * r1).yx * float2(0.47, 0.39) + 0.61, foamLod + 1.1, textured),
+                         HW_FoamTap((p - 0.6 * r0).yx * float2(0.47, 0.39), foamLod + 1.1, textured), w0);
+    float vein = lerp(cellsRun.a, 0.72 * cellsRun.a + 0.28 * cellsFine.a, 1.0 - smoothstep(0.06, 0.16, footprint));
+    lace = vein;
+
+    // Surf.dds A has a uniform histogram, so the cutoff IS the clear share: 25 % clear right behind the lip, 96 % by the time the
+    // next bore comes. Thin bright threads on clear water, never a sheet with holes.
+    float cut = lerp(0.26, 0.93, pow(sinceBore, 0.42)) + 0.10 * (1.0 - setEnv);
+    float edgeW = lerp(0.050, 0.12, smoothstep(0.03, 0.40, footprint));
+    float threads = smoothstep(cut - edgeW, cut + edgeW, vein) * (1.0 - smoothstep(0.55, 0.92, sinceBore));
+    float white = lerp(0.58, 1.0, smoothstep(0.18, 0.66, lerp(cellsRun.r, cellsFine.r, 0.5)));
+    float laceRun = smoothstep(0.38, 0.70, lerp(cellsRun.a, cellsRun.g, 0.30));
+    float laceBack = threads;
+    // the swash's own leading edge: a hand's width of water, bright and torn, that draws the waterline
+    float rim = (1.0 - smoothstep(0.035, 0.12, zM + 0.05 * (vein - 0.5))) * lerp(0.42, 0.90, 0.5 + 0.5 * crestCos);
+    // on flat sand 12 cm of depth is six metres of beach: the edge is a width on the ground there, or the whole sheet went white with holes in it
+    if (known) rim = (1.0 - smoothstep(0.30, 1.30, zM / clamp(length(HW_ShoreSlopeP), 0.012, 0.5) + 0.7 * (vein - 0.5))) * lerp(0.50, 0.95, 0.5 + 0.5 * crestCos);
+    float swashEdge = rim * smoothstep(0.24, 0.52, vein + 0.22 * lipW) * lerp(0.55, 1.0, windMask);
+
+    // contact water is never quite clean between bores: a thin film with stray bubble lines (W4-G6: contact foam stays above zero)
+    float residue = lip * windMask * lerp(0.035, 0.12, smoothstep(0.60, 0.95, vein));
+
+    // the white is torn by the same cells wherever it is: lipW is how much of the water is covered, not how opaque a smooth disc is
+    float torn = 0.45 * cellsRun.a + 0.55 * cellsFine.a, cutL = lerp(1.02, 0.10, lipW);
+    lipW = smoothstep(cutL - 0.10, cutL + 0.10, torn) * smoothstep(0.02, 0.30, lipW);
+    float strength = lerp(setEnv * windMask, 1.0, 0.85 * brkW);
+    float beach = max(max(outer * strength * max(lipW * lerp(white, 0.35 + 0.65 * white, brkW), threads * 0.62), swashEdge), residue);
+
+    // Steep windward rock face impact collar (cliffW > 0.65 gets crisp rebound surge foam)
+    float wallFactor = max(cliffW, smoothstep(0.35, 1.10, zMFw));
+    float impact = saturate(0.42 + 0.42 * crestCos * setEnv + 0.26 * surgeCue) * lerp(0.42, 1.15, windMask);
+    float cliffBoost = 1.0 + 0.30 * smoothstep(0.65, 0.95, cliffW) * saturate(HW_WindwardIn);
+    float collar = (lip * lerp(laceRun, white, saturate(impact))
+                 + outer * (0.22 + 0.36 * saturate(surgeCue)) * lerp(laceRun, white, 0.72) * saturate(impact)
+                 + (1.0 - lip) * outer * laceBack * (1.0 - saturate(impact) * 0.75) * 0.38) * cliffBoost;
+    return saturate(lerp(beach, collar, wallFactor) * visibility * zGate);
 }
 
 float3 HW_CliffPerturbN(float3 N, float3 t1, float3 t2, float cliffW, float surgeCue, float zM, float2 p)
@@ -1655,26 +1861,86 @@ bool HW_TexelValidatedRefract(float2 screenUv, float2 bentUv, float linearDepth,
     return true;
 }
 
+float HW_CausticWaveCore(float2 q, float t)
+{
+    float v = (sin(q.x + t * 0.43) + sin(q.y - t * 0.37)
+             + 0.7 * sin(q.x * 0.61 + q.y * 0.79 + t * 0.19)) / 2.7;
+    float r = saturate(1.0 - abs(v));
+    return r * r * r;
+}
+
+float3 HW_SurfaceCausticRGBCore(float zM, float footprint, float3 pCam, float3 B_cam, float3 dBx, float3 dBy,
+    float3 V, float3 L, float3 up, float3 windS, float3 sideS, float t, float shadow)
+{
+    float3 caustic = 0.0;
+    [branch] if (zM > 0.04 && zM < 12.0 && dot(L, up) > 0.04 && footprint < 0.55)
+    {
+        float3 cN = cross(dBx, dBy);
+        float cL2 = dot(cN, cN);
+        float edgeLim = max(0.40, length(B_cam) * 0.11);
+        float3 faceN = (cL2 > 1e-10 && length(dBx) < edgeLim && length(dBy) < edgeLim)
+            ? cN * rsqrt(cL2)
+            : up;
+        if (dot(faceN, V) < 0.0) faceN = -faceN;
+
+        float3 sr = -refract(-L, up, 1.0 / HW_Ln);
+        if (dot(sr, up) < 0.05) sr = up;
+        float faceAlign = saturate(dot(faceN, sr) * 0.82 + 0.18);
+
+        float zBed = max(0.0, dot(pCam - B_cam, up));
+        float3 surfPt = HW_LocalWorldPos(B_cam) + sr * (zBed / max(dot(sr, up), 0.18));
+        float2 q0 = float2(dot(surfPt, windS), dot(surfPt, sideS));
+        // Ben Cloward Ep. 41/42: pre-warp both counter-scrolling caustic layers once per layer with a scrolling ripple offset.
+        float2 ripple = float2(
+            HW_Noise(q0 * 0.42 + float2(0.0, t * 0.30)) - 0.5,
+            HW_Noise(q0 * 0.42 + float2(6.3, t * 0.30 - 3.7)) - 0.5) * 0.78;
+        float2 qW = q0 + ripple;
+        // Refracted sun-tangent chromatic dispersion split (+delta R, 0 G, -delta B) growing with water depth.
+        float2 dispDir = float2(dot(sr, windS), dot(sr, sideS));
+        float dL2 = dot(dispDir, dispDir);
+        dispDir = dL2 > 1e-4 ? dispDir * rsqrt(dL2) : float2(0.83, -0.55);
+        float2 delta = dispDir * lerp(0.11, 0.24, saturate(zM / 5.0));
+
+        // Dual counter-scrolling caustic layers (Ep. 41) sharing per-layer warp (saves 60% ALU vs 6x noise evals!)
+        float2 qA0 = qW * 1.55 + float2(0.42, 0.26) * t;
+        float2 warpA = (float2(HW_Noise(qA0 * 0.31 + t * 0.035), HW_Noise(qA0 * 0.27 - t * 0.029 + 13.7)) - 0.5) * 2.6;
+        float2 qA = qA0 + warpA;
+
+        float2 qB0 = float2(qW.x * 0.76 - qW.y * 0.65, qW.x * 0.65 + qW.y * 0.76) * 2.05 + float2(-0.35, -0.29) * t;
+        float2 warpB = (float2(HW_Noise(qB0 * 0.29 - t * 0.032 + 5.1), HW_Noise(qB0 * 0.25 + t * 0.027 + 19.3)) - 0.5) * 2.4;
+        float2 qB = qB0 + warpB;
+
+        float2 dA = delta * 1.45;
+        float2 dB = float2(delta.x * 0.76 - delta.y * 0.65, delta.x * 0.65 + delta.y * 0.76) * 1.65;
+
+        float3 a3 = float3(HW_CausticWaveCore(qA + dA, t), HW_CausticWaveCore(qA, t), HW_CausticWaveCore(qA - dA, t));
+        float3 b3 = float3(HW_CausticWaveCore(qB + dB, t * 1.12), HW_CausticWaveCore(qB, t * 1.12), HW_CausticWaveCore(qB - dB, t * 1.12));
+        float3 net = 0.56 * max(a3, b3) + 0.44 * (a3 * b3 * 2.15 + min(a3, b3) * 0.45);
+        // 2026-12-26: a cloud or a low sun's long way through one took nearly all of the net away; it showed only under an open sky at noon (the
+        // owner). A lit bed keeps a good half of it: light through a broken deck is still directional.
+        bool sea = HW_WaterTypeIn >= 99.5 && HW_BodyIdIn < 0.5;
+        float lit = sea ? lerp(0.30, 1.0, shadow) * lerp(0.55, 1.0, HW_SampleCloudShadowDual(pCam)) : shadow * HW_SampleCloudShadowDual(pCam);
+        float env = faceAlign * lit
+                  * smoothstep(0.04, 0.35, zM) * (1.0 - smoothstep(6.0, 12.0, zM))
+                  * (1.0 - smoothstep(0.18, 0.55, footprint));
+        caustic = net * env;
+    }
+    return caustic;
+}
+
+float3 HW_SurfaceCausticRGB(float zM, float footprint, float3 pCam, float3 V, float3 L, float3 up,
+    float3 windS, float3 sideS, float linearDepth, float usedSceneLin, float t, float shadow)
+{
+    float thickRefr = min(max(linearDepth - usedSceneLin, 0.0) * length(pCam) / max(-linearDepth, 1e-3), 24.0);
+    float3 B_cam = pCam - V * thickRefr;
+    return HW_SurfaceCausticRGBCore(zM, footprint, pCam, B_cam, ddx(B_cam), ddy(B_cam), V, L, up, windS, sideS, t, shadow);
+}
+
 float HW_SurfaceCaustic(float zM, float footprint, float3 pCam, float3 V, float3 L, float3 up,
     float3 windS, float3 sideS, float linearDepth, float usedSceneLin, float t, float shadow)
 {
-    float caustic = 0.0;
-    [branch] if (zM > 0.04 && zM < 12.0 && dot(L, up) > 0.04 && footprint < 0.55)
-    {
-        float thickRefr = min(max(linearDepth - usedSceneLin, 0.0) * length(pCam) / max(-linearDepth, 1e-3), 24.0);
-        float3 B_cam = pCam - V * thickRefr;
-        float3 sr = -refract(-L, up, 1.0 / HW_Ln);
-        if (dot(sr, up) < 0.05) sr = up;
-        float zBed = max(0.0, dot(pCam - B_cam, up));
-        float3 surfPt = HW_LocalWorldPos(B_cam) + sr * (zBed / max(dot(sr, up), 0.18));
-        float2 q = float2(dot(surfPt, windS), dot(surfPt, sideS));
-        float ridge = saturate(1.0 - abs(HW_CausticField(q, t)));
-        ridge *= ridge;
-        caustic = ridge * ridge * shadow * HW_SampleCloudShadowDual(pCam)
-                * smoothstep(0.04, 0.35, zM) * (1.0 - smoothstep(6.0, 12.0, zM))
-                * (1.0 - smoothstep(0.18, 0.55, footprint));
-    }
-    return caustic;
+    return dot(HW_SurfaceCausticRGB(zM, footprint, pCam, V, L, up, windS, sideS, linearDepth, usedSceneLin, t, shadow),
+        float3(0.2126, 0.7152, 0.0722));
 }
 
 bool HW_UndersideTap(float2 uv, float2 dim, float linearDepth, out float3 rgb, out float geomWeight)
@@ -1846,7 +2112,7 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
     float3 windS = phaseT1 * cos(wind) + phaseT2 * sin(wind);
     float3 sideS = cross(phaseUp, windS);
     float3 wp = HW_LocalWorldPos(vertex.wposition);
-    float2 p = float2(dot(wp, windS), dot(wp, sideS));
+    float2 p = float2(dot(wp, windS), dot(wp, sideS)) + float2(dot(HW_UnfoldW, windS), dot(HW_UnfoldW, sideS));
     float mpp = length(vertex.wposition) * 2.0
         / max(frame_.Environment.projection_matrix._22 * frame_.Screen.resolution.y, 1.0);
     // At distant world origins, don't draw wavelengths smaller than float precision.
@@ -1866,6 +2132,7 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
     float share = detailVar / 8;
     float s = sqrt(2 * share) * windAmp * 1.25; // leave more slope energy in the filtered lobe
     float2 g = vertex.texcoord;                            // the mesh's slope, smooth across the triangle
+    float2 gRain = 0;                                      // M8: rain-ring slope tracked separately so beachSmooth preserves RainLight in shallows
     float pixelVar = lerp(0.00025, 0.002, calm01);
     float crest = 0;
     float crestWeight = 0;
@@ -1900,7 +2167,8 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
         {
             float2 rr = HW_RainRings(p, t, rain, footprint);
             float3 rW = windS * rr.x + sideS * rr.y;
-            g += float2(dot(rW, t1), dot(rW, t2));
+            gRain = float2(dot(rW, t1), dot(rW, t2));
+            g += gRain;
             pixelVar += rain * lerp(HW_RAIN_VAR, lerp(0.026, HW_RAIN_VAR, calm01), step(0.5, HW_BodyIdIn));
         }
         // Revale's visual17: Tardif's two moving normal layers supply the fine, independent facets missing from the analytic
@@ -1923,7 +2191,9 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
     }
 #else
     float packet = .5;                                     // read again only by HW_FoamBreakup, under crest foam, which is 0 past 0.24 m
-    [branch] if (footprint * 10 < HW_DETAIL[0].x)
+    // 2026-12-26: not on the Fourier sea, which carries every wave down to 16 cm itself. Eight fixed directions crossed into a plaid there.
+    bool fftSea = HW_CrestFoamIn >= 0.0 && opticIn >= 99.5;
+    [branch] if (!fftSea && footprint * 10 < HW_DETAIL[0].x)
     {
     packet = HW_Noise(p * .052 + float2(t * .013, -t * .008));
     float detailShift = (packet - .5) * 1.4;
@@ -1954,7 +2224,8 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
     {
         float2 rr = HW_RainRings(p, t, rain, footprint);
         float3 rW = windS * rr.x + sideS * rr.y;
-        g += float2(dot(rW, t1), dot(rW, t2));
+        gRain = float2(dot(rW, t1), dot(rW, t2));
+        g += gRain;
         pixelVar += rain * lerp(HW_RAIN_VAR, lerp(0.026, HW_RAIN_VAR, calm01), step(0.5, HW_BodyIdIn));
     }
     // Revale's visual17: Tardif's two moving normal layers supply the fine, independent facets missing from the analytic
@@ -1963,7 +2234,7 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
     if (!HW_Methane && (hwDebug & 32) == 0)
     {
         bool windAdvected = !HW_Bloom && !HW_EyeUnder(normalize(-vertex.wposition), up) && opticIn != 8.0;
-        [branch] if (footprint < 0.48)
+        [branch] if (footprint < (HW_CrestFoamIn >= 0.0 ? 1.6 : 0.48))
         {
             float3 grad = t1 * vertex.texcoord.x + t2 * vertex.texcoord.y;
             float2 orbital = float2(dot(grad, windS), dot(grad, sideS));
@@ -1974,6 +2245,20 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
         if (windAdvected) pixelVar += 0.010 * windAmp * windAmp * smoothstep(0.10, 0.48, footprint);
     }
 #endif   // 32: no atlas on the material (Look.NoNormalMaps); past .48 m it fades to 0 (the far path)
+    // Track 3 (EasyWaterscape): 2D swirly currents + travelling wind-gust tiling breakup on open/windy water
+    // (preserves v0.2.27 calm inland-lake RainLight fixes by fading out on calm inland lakes).
+    if (!HW_Methane && !HW_Bloom)
+    {
+        float lakeCalmGate = lerp(1.0, calm01, step(0.5, HW_BodyIdIn));
+        float gustVar = 0.0;
+        float2 swirl = HW_MacroSurfaceLife(p, t, u10, lakeCalmGate, footprint, gustVar);
+        if (dot(swirl, swirl) > 1e-8)
+        {
+            float3 swirlW = windS * swirl.x + sideS * swirl.y;
+            g += float2(dot(swirlW, t1), dot(swirlW, t2));
+        }
+        pixelVar += gustVar * lakeCalmGate;
+    }
 #ifdef HW_GPU_SURFACE
     // Distant inland lakes retain wind-patch texture as short normal detail fades.
     if (HW_BodyIdIn > 0.5 && !HW_Methane && !HW_Bloom)
@@ -2013,6 +2298,9 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
     float farBlue = saturate((length(vertex.wposition) - 250.0) / 150.0);
 #ifdef HW_GPU_SURFACE
     if (HW_BodyIdIn > 0.5) farBlue = 0.0;
+    // 2026-12-26: over a shelf the sea turned from turquoise to 40 m blue between 250 and 400 m from the eye -- a bright disc that went where
+    // the player went. The tile knows its bed for kilometres: the blue takes over only where that ends, in the haze.
+    if (HW_BodyIdIn < 0.5 && HW_FineBedIn >= 0.0 && bd.Color.a > -0.5) farBlue = saturate((length(vertex.wposition) - 3500.0) / 2500.0);
 #endif
     float thickM;
 #ifdef SOFT_PARTICLE
@@ -2050,9 +2338,10 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
     // Keep depth-buffer thickness for nearby hulls and swimmers. Beyond 65 m the tile
     // bed replaces the voxel clipmap's stepped receiver depth when looking down on water,
     // fading smoothly across grazing elevation 0.05..0.12 so fwidth(zM) never steps.
-    if (HW_FineBedIn >= 0.0 && !farSea && elevation > 0.05)
+    float farBed = HW_BodyIdIn < 0.5 ? smoothstep(120.0, 260.0, length(vertex.wposition)) : 0.0;     // the sea: past that at every angle
+    if (HW_FineBedIn >= 0.0 && !farSea && (elevation > 0.05 || farBed > 0.0))
     {
-        float wBed = smoothstep(18.0, 65.0, length(vertex.wposition)) * smoothstep(0.05, 0.12, elevation);
+        float wBed = max(farBed, smoothstep(18.0, 65.0, length(vertex.wposition)) * smoothstep(0.05, 0.12, elevation));
         thickM = lerp(thickM, min(HW_FineBedIn / max(elevation, 0.05), 1e4), wBed);
         zM = lerp(zM, HW_FineBedIn, wBed);
     }
@@ -2073,12 +2362,21 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
     float cliffW = 0;
     float surgeCue = 0;
 #endif
+    bool seaBody = opticIn >= 99.5 && HW_BodyIdIn < 0.5 && !HW_Methane && !HW_Bloom;
     float swash = elevation > 0 ? saturate((0.65 - zM) / 0.65) : 0;
     float steepen = elevation > 0 ? saturate((3.5 - zM) / 3.0) * (1.0 - swash) : 0;
     float2 gMesh = vertex.texcoord;
     float2 gDetail = g - gMesh;
-    gDetail = gDetail * (1.0 + 0.9 * steepen) * (1.0 - swash);
-    g = gMesh * lerp(1.0, 0.3, swash) + gDetail;
+    // M8: Track 3 shallow beach meso-normal attenuation applies to wind detail ONLY (keeps gMesh and RainLight rings intact).
+    float2 gWind = gDetail - gRain;
+    if (elevation > 0 && !HW_Methane && !HW_Bloom)
+    {
+        float beachSmooth = lerp(pow(saturate(zM / 1.4), 0.65), 1.0, cliffW);
+        gWind *= lerp(1.0, seaBody ? max(beachSmooth, 0.90) : beachSmooth, smoothstep(1.6, 0.04, zM));
+    }
+    float flatten = seaBody ? 0.15 * swash : swash;
+    gDetail = (gWind + gRain) * (1.0 + 0.9 * steepen) * (1.0 - flatten);
+    g = gMesh * lerp(1.0, seaBody ? 0.7 : 0.3, swash) + gDetail;
     if ((hwDebug & 16) != 0) g = gMesh * lerp(1.0, 0.3, swash);
     // Revale's visual15: analytic screen-pixel slope variance (a linear slope changes by dx/dy across the pixel). Widen
     // specular lobes where a low camera angle packs several moving wave faces into one pixel, rather than letting them flash.
@@ -2088,6 +2386,13 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
     if (elevation > 0)
         N = HW_CliffPerturbN(N, t1, t2, cliffW, surgeCue, zM, p);
     float3 V = normalize(-vertex.wposition);               // the camera is at 0 (camera-relative)
+    // rc3: a facet turned away from the eye is hidden behind the wave it belongs to, but a normal map draws it: N.V clamped to .02
+    // made it a flat mirror of the horizon with a hard outline. On the wind sea such normals lean back to the last visible angle.
+    // seaBody: the optic code 100 + t is only ever the sea's. Rivers, lakes and room water keep rc2's optics to the bit.
+    float leanW = elevation > 0 && seaBody ? smoothstep(3.0, 9.0, u10) : 0.0;
+    float hidden = 0.07 + 0.42 * saturate(elevation) - dot(N, V);
+    hidden = 0.5 * (hidden + sqrt(hidden * hidden + 0.012));           // a smooth floor: a hard one drew a bright line round every such facet
+    if (leanW * hidden > 0.0) N = normalize(N + V * (0.80 * leanW * hidden));
     float3 L = -frame_.Light.directionalLightVec;
     // 0.10.0 the moon (Revale's visual10-12): Hydro's code rides in the material's AlphaSaturation (MoonLight.cs).
     float moonStrength;
@@ -2113,18 +2418,31 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
     float sunUp = max(0.05, dot(up, L));
     float3 bodyLight = AmbientDiffuse(body, Nb, -1) * frame_.Light.ambientDiffuseFactor
                      + body / 3.14159265 * max(0.05, dot(Nb, L)) * frame_.Light.directionalLightColor * frame_.Light.directionalLightDiffuseFactor * shadow;
-    // Compute gradients across the quad before splitting the two optical paths.
+    // Compute gradients across the quad before splitting the two optical paths (M6: includes bed ddx/ddy outside branch!).
     float meshHeight = dot(vertex.wposition, up) - bd.Color.g;
     float crestWidth = fwidth(meshHeight);
     float slopeFootprint = length(ddx(gMesh)) + length(ddy(gMesh));
+#ifdef SOFT_PARTICLE
+    float centerBedThick = min(max(linearDepth - centerSceneLin, 0.0) * length(vertex.wposition) / max(-linearDepth, 1e-3), 24.0);
+    float3 centerBedCam = vertex.wposition - V * centerBedThick;
+    float3 centerBedDx = ddx(centerBedCam);
+    float3 centerBedDy = ddy(centerBedCam);
+#endif
 
     [branch] if (!eyeUnder)
     {
+        // Track 3 (Acerola): couple foam into micro-roughness (a = roughness + foam * k) so aerated crests & wakes roughen reflections naturally.
+        float foamRoughHint = saturate(max(max(HW_CrestFoamIn, 0.0), HW_ExtraFoamIn));
+        float effPixelVar = pixelVar + foamRoughHint * 0.042;
         float nv = max(dot(N, V), 0.02);
-        float F = liquid ? HW_RoughFresnel(nv, pixelVar) : HW_Fresnel(nv, 1, HW_Ln);
+        float F = liquid ? HW_RoughFresnel(nv, effPixelVar) : HW_Fresnel(nv, 1, HW_Ln);
+        // Track 3 (EasyWaterscape): preserve crisp grazing specular reflection on dark/night water
+        float darkWater = 1.0 - smoothstep(0.04, 0.26, dot(up, L));
+        float grazeTerm = pow(1.0 - nv, 4.0) * (1.0 - 0.65 * HW_SurfaceRoughness(effPixelVar));
+        F = saturate(F + 0.14 * darkWater * grazeTerm);
         // The environment the engine reflects in every glossy surface (its probe), at the water's own
         // Fresnel -- not through the BRDF lookup table, which the billboard pass does not bind.
-        float gloss = saturate(1 - 2.5 * sqrt(pixelVar));
+        float gloss = saturate(1 - 2.5 * sqrt(effPixelVar));
         float3 Rw = -reflect(V, N);                        // the WORLD ray: t100 and the screen-space march use it
         float3 R = Rw; R.x = -R.x;                         // Keen's cubemap X flip, for the probe (SampleIBL) only
         uint iw, ih, levels; SkyboxIBLCloseTex.GetDimensions(0, iw, ih, levels);
@@ -2133,8 +2451,21 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
         // changes of a moving mesh normal into flashing probe texels; the lost sharpness belongs in the resolved wave normal.
         float level = max((1 - gloss) * levels, lerp(0.35, 1.5, calm01)) + frame_.Light.SkipIBLevels;
         float3 ibl = SampleIBL(R, level, -1);
-        float3 env = HW_ReflectedSky(Rw, ibl, pixelVar, calm01, rain) * F * frame_.Light.ambientSpecularFactor;
-        float4 ssr = HW_WaterHiZSSR(vertex, Rw, F, pixelVar, footprint);
+        float3 env = HW_ReflectedSky(Rw, ibl, effPixelVar, calm01, rain) * F * frame_.Light.ambientSpecularFactor;
+        // 2026-12-26 THE SEA REFLECTS THE SKY THAT IS DRAWN. The engine's probe is a dim grey and RevaleWeather's sky map (t100) is display
+        // referred (about 0.9 at a clear horizon); beside sunlit sand the drawn sky measures 5 to 9 on the owner's recording (first read as 5 to 9: the tonemap had flattened it, and rc4's sea came out whiter than its sky). Either one gave a
+        // slate sea under a bright sky, and every wave face went flat. By day the map is brought to that level; without it the analytic sky is.
+        float skyDay = smoothstep(-0.08, 0.22, dot(L, up)) * saturate(HW_AtmoIn);
+        [branch] if (seaBody && skyDay > 0.0)
+        {
+            float rough0 = HW_SurfaceRoughness(effPixelVar);
+            float3 Ru = normalize(Rw + up * max(0.0, 0.03 - dot(Rw, up)));
+            float3 skyS = HW_W4S.y >= 0.5 ? HW_SampleOctaEnvMip(Ru, 3.0 * rough0) * float3(3.3, 5.2, 5.4) : 0.0;
+            [branch] if (dot(skyS, skyS) < 1e-6)
+                skyS = HW_SnellWindowSky(Ru, float3(-Ru.x, Ru.yz), L, up) * float3(1.8, 3.1, 3.6) * (1.0 - 0.45 * saturate(HW_CloudCovIn - 0.22));
+            env = lerp(env, min(skyS, 14.0) * F, skyDay * (1.0 - 0.25 * rough0));
+        }
+        float4 ssr = HW_WaterHiZSSR(vertex, Rw, F, effPixelVar, footprint);
         env = lerp(env, ssr.rgb * F, ssr.w);
         if ((hwDebug & 4) != 0) env = 0;
         // Glitter: anisotropic Beckmann. Cox-Munk (1954) splits the unresolved slope into
@@ -2152,7 +2483,7 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
             // The Fourier sea keeps pin glints at close range. A pixel covering
             // more water sees a wider lobe and less of the sharp component.
             float glintFade = HW_CrestFoamIn >= 0.0 ? smoothstep(.04, .24, footprint) : 0.0;
-            float sunVar = max(pixelVar, lerp(.008, .016, glintFade));
+            float sunVar = max(pixelVar, seaBody ? lerp(.0035, .014, glintFade) : lerp(.008, .016, glintFade));   // rc4: sea glints are points, not a sheet
             float sigmaA2 = max(sunVar * sqrt(r2), 1e-4);
             float sigmaC2 = max(sunVar / sqrt(r2), 1e-4);
             float3 Talong = t1 * cos(wind) + t2 * sin(wind);
@@ -2168,14 +2499,15 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
             // Revale's visual18: a second, narrower lobe lets the two scrolling normal layers break the sun into small
             // moving highlights. The pixel footprint remains in both widths, so distant facets broaden instead of
             // flashing. The broad old lobe is subdued, not discarded.
-            float sharpA2 = max(sigmaA2 * .60, .008);
-            float sharpC2 = max(sigmaC2 * .60, .008);
+            float sharpMin = seaBody ? .0022 : .008;
+            float sharpA2 = max(sigmaA2 * .60, sharpMin);
+            float sharpC2 = max(sigmaC2 * .60, sharpMin);
             float Dsharp = exp(-(zx * zx / sharpA2 + zy * zy / sharpC2))
                          / (3.14159265 * sqrt(sharpA2 * sharpC2) * nh * nh * nh * nh);
             float Fh = HW_Fresnel(dot(V, H), 1, HW_Ln);
             float sharpShare = .45 * (1.0 - glintFade);
             sun = frame_.Light.directionalLightColor * frame_.Light.directionalLightSpecularFactor * shadow
-                * min(lerp(D, Dsharp, sharpShare) * Fh / (4 * nv), 3.0);
+                * min(lerp(D, Dsharp, sharpShare) * Fh / (4 * nv), seaBody ? lerp(lerp(0.24, 0.42, smoothstep(0.4, 3.0, zM)), 0.75, glintFade) : 3.0);
             sun *= HW_SampleCloudShadowDual(vertex.wposition);
             sun *= HW_CliffSpecBoost(cliffW, surgeCue, zM);
         }
@@ -2191,11 +2523,26 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
         float optical = thickM / cosS + thickM / cosV;
 #endif
 #ifdef SOFT_PARTICLE
+        // rc3: the light's own path. thickM is the straight eye ray; at a beach's grazing view it is 3-5 times the refracted one, and a
+        // knee-deep shallow lost its red and turned neon. Water bends the ray to within 48.6 degrees of the vertical, so the path is
+        // the depth over the refracted cosine, down and back up. Never longer than before: a view straight down is unchanged.
         float viewPath = thickM;
+        if (seaBody)
+        {
+            float cosG = sqrt(1.0 - (1.0 - saturate(elevation) * saturate(elevation)) / (HW_Ln * HW_Ln));
+            viewPath = min(thickM, zM * (1.0 / cosG + 1.0 / cosS));
+        }
 #else
         float viewPath = thickM / max(nv, 0.15);
 #endif
         float3 sigma = HW_SpectralSigma(zM);
+        // surf-zone water at sea: stirred sediment and dissolved organics (Bricaud 1981) shorten the sight and take a little blue,
+        // so the bed goes amber, olive, then deep teal instead of staying lit cyan. Lakes and rivers keep their own spectrum.
+        if (seaBody)
+        {
+            float surfZone = 1.0 - smoothstep(4.0, 14.0, zM);
+            sigma = sigma * (1.0 - 0.18 * surfZone) + float3(0.0, 0.0, 0.03) * (1.0 - smoothstep(0.4, 2.4, zM));
+        }
         float3 Tbed = exp(-sigma * viewPath);
         float3 cover = 1.0 - Tbed;
         float opaque;
@@ -2211,11 +2558,18 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
         // Same pigment as the underwater fog (body hue at 0.08), pulled toward a darker
         // ocean teal. The lit body is held down so daylight does not turn the sheet
         // into a bright pool while the column underneath stays dark.
+        // 2026-12-26 THE LOW SUN (owner: the reference's colours when the sun is low, and the light through its water). Its light has crossed
+        // the most air: gold on the glints and the foam, amber where it comes through a wave, the water between dark brown, not green.
+        float lowSun = seaBody ? (1.0 - smoothstep(0.10, 0.45, dot(up, L))) * smoothstep(-0.06, 0.03, dot(up, L)) : 0.0;
+        float3 sunTone = lerp(float3(1, 1, 1), float3(1.0, 0.46, 0.09), lowSun);
+        // the path of the low sun: points of gold on the faces that catch it, not a white sheet
+        sun *= sunTone * lerp(1.0, 0.30 * saturate(0.12 + dot(sun, float3(0.02, 0.02, 0.02))), lowSun);
         float sunGate = clamp((dot(up, L) + 0.1) / 0.4, 0.05, 1.0);
         float bodyMax = max(HW_Lbody.r, max(HW_Lbody.g, HW_Lbody.b));
         float3 fogRgb = (HW_Lbody / max(bodyMax, 1e-4)) * 0.08 * sunGate * lerp(HW_SKYFILL, 1.0, shadow);
         float3 ocean = fogRgb * HW_Locean * HW_Lgrade;
         if (liquid) ocean *= lerp(1.12, 0.74, saturate(dot(V, up)));
+        if (seaBody) ocean *= float3(1.0, 1.30, 0.97);   // rc3: the open sea's scatter toward cerulean-teal; it read purple-navy under a warm sky
         bool wake = max(HW_WakeFillIn, max(HW_ExtraFoamIn, HW_WakeCrestIn)) > 0.002;
         bool textured = false;
         float4 wakeCells = 0.5;
@@ -2259,6 +2613,14 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
         }
         if ((hwDebug & 2) != 0) { sun = 0; moon = 0; flash = 0; }
         float3 bedTint = bodyLight * 0.22 + ocean;
+        // rc4: the light the water itself sends back. It was near black offshore and left the shallows to the sand's colour (green over orange
+        // sand). Backscatter follows the sun; bright and turquoise over a shallow bed, a deep teal-blue past it.
+        if (seaBody)
+        {
+            float sunLit = dot(frame_.Light.directionalLightColor, float3(0.2126, 0.7152, 0.0722)) * frame_.Light.directionalLightDiffuseFactor * sunUp * lerp(0.35, 1.0, shadow);
+            float shoal = 1.0 - smoothstep(2.0, 16.0, zM);
+            bedTint += lerp(lerp(float3(0.0016, 0.0098, 0.0128), float3(0.0032, 0.0290, 0.0490), shoal), lerp(float3(0.0120, 0.0084, 0.0050), float3(0.0560, 0.0220, 0.0046), shoal), lowSun) * sunLit;
+        }
         float3 rgb = env + sun + moon + flash + (1 - F) * (HW_Methane || HW_Bloom ? opaque * bedTint : cover * bedTint);
         float alpha = saturate(F + (1 - F) * opaque);
 #ifdef SOFT_PARTICLE
@@ -2278,8 +2640,18 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
                 float usedSceneLin;
                 if (HW_TexelValidatedRefract(screenUv, bentUv, linearDepth, dLin, zM, centerRaw, centerSceneLin, refracted, copyWeight, usedSceneLin)
                     && copyWeight > 0.01)
-                    refracted *= 1.0 + 0.52 * HW_SurfaceCaustic(zM, footprint, vertex.wposition, V, L, up, windS, sideS,
-                                                               linearDepth, usedSceneLin, t, shadow);
+                {
+                    float usedThick = min(max(linearDepth - usedSceneLin, 0.0) * length(vertex.wposition) / max(-linearDepth, 1e-3), 24.0);
+                    float3 usedBedCam = vertex.wposition - V * usedThick;
+                    float3 net = HW_SurfaceCausticRGBCore(zM, footprint, vertex.wposition, usedBedCam, centerBedDx, centerBedDy,
+                                                                       V, L, up, windS, sideS, t, shadow);
+                    // stronger on the sea's clear shallows (the owner: see them through the water), so its rainbow is held to a fringe there
+                    if (seaBody) net = 1.55 * lerp(dot(net, float3(0.30, 0.45, 0.25)), net, 0.45) - 0.16 * smoothstep(0.1, 0.5, zM) * (1.0 - smoothstep(6.0, 12.0, zM)) * (1.0 - smoothstep(0.18, 0.55, footprint)); else net *= 0.58;
+                    refracted *= (1.0 + net) * lerp(float3(1, 1, 1), float3(0.92, 0.46, 0.20), lowSun);
+                    // RevaleWeather darkens wet sand down to a wave's trough and stops; through the water that edge was a grey stripe along the
+                    // beach. All of the seabed is wet: bring the band back to the bed beside it. Only in a frame that coat was drawn in (ShoreCoatState): without it the whole bed flashed.
+                    if (seaBody && HW_Night4.z > 0.01) refracted *= 1.0 + 0.85 * saturate(HW_Night4.z) * smoothstep(0.03, 0.16, zM) * (1.0 - smoothstep(0.40, 0.95, zM));
+                }
             }
             HW_CompositeRefract(rgb, alpha, env, sun + moon + flash, F, refracted, bedTint, cover, copyWeight, copyFade);
         }
@@ -2292,32 +2664,67 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
         }
         else
         {
-            // Revale's visual22-43: pale caps only on the high, upward-facing crown of the DRAWN mesh -- its height above the
-            // still water (encoding 2's Color.g, Look.StillPlane). The screen-space footprint softens the edge of its triangles.
-            [branch] if (liquid && footprint < 0.85 && meshHeight > 0.04 && dot(L, up) > 0.02)
-            {
-                float3 jewel = lerp(float3(0.03, 0.38, 0.46), float3(0.06, 0.48, 0.36), saturate((12.0 - zM) / 10.5));
-                float backlit = pow(saturate(dot(V, -normalize(L + N * 0.45))), 3.0);
-                float overhead = 0.20 * saturate(dot(up, L)) * saturate(length(g) * 1.6);
-                rgb += jewel * (backlit + overhead) * saturate((meshHeight - 0.04) / 0.32)
-                     * (1.0 - smoothstep(0.35, 0.85, footprint)) * shadow * HW_SampleCloudShadowDual(vertex.wposition)
-                     * exp(-HW_SIG_DEEP * max(meshHeight, 0.0));
-            }
+            // Track 3 (Acerola / Atlas / Horvath 4-term crest SSS + Polish #5 sun-tinted dusk ramp):
             foam = HW_CrestFoam(meshHeight, dot(gMesh, gMesh), footprint, cell,
                                 crestWidth, slopeFootprint)
                  * smoothstep(.08, .60, zM);
             [branch] if (foam > .001) foam *= HW_FoamBreakup(p, t, packet, footprint);
+            float sssFoamHint = max(foam, max(HW_CrestFoamIn, 0.0));
+            [branch] if (liquid && footprint < 0.85 && (meshHeight > 0.04 || sssFoamHint > 0.05) && dot(L, up) > 0.0)
+            {
+                float3 sunC = frame_.Light.directionalLightColor * frame_.Light.directionalLightDiffuseFactor;
+                float3 sunT = sunC / max(dot(sunC, float3(0.2126, 0.7152, 0.0722)), 1.0);
+                rgb += HW_AcerolaCrestSSS(N, V, L, up, meshHeight, zM, sssFoamHint, footprint)
+                     * lerp(float3(1, 1, 1), float3(9.0, 1.10, 0.25), lowSun) * sunT * smoothstep(0.0, 0.12, dot(L, up)) * (1.0 - F)
+                     * shadow * HW_SampleCloudShadowDual(vertex.wposition);
+            }
+        }
+        // the sun comes through a wave where it is thin: all of a breaker's ridge, most at its lip, and the tops of the sea's own crests when the
+        // sun is low. Seen on the face turned to the eye. Green by day (the red is gone in a metre), amber when the light is.
+        [branch] if (seaBody && dot(L, up) > -0.02)
+        {
+            float3 Vh = V - up * dot(V, up);
+            float facing = smoothstep(-0.05, 0.50, dot(N, Vh * rsqrt(max(dot(Vh, Vh), 1e-4))));
+            // open crests only between the eye and the sun: away from it the amber lay on the sea in patches
+            float toSun = saturate(dot(L - up * dot(L, up), -Vh) / max(length(L - up * dot(L, up)) * length(Vh), 1e-3));
+            float glow = lowSun * 0.22 * smoothstep(0.1, 2.2, meshHeight / max(HW_StormIn.y, 0.12)) * facing * toSun * toSun * toSun * (1.0 - smoothstep(1.5, 8.0, footprint));
+            if (HW_BreakIn.y > 0.04)
+            {
+                float sbn = HW_BreakIn.x / HW_BreakIn.y;
+                float ridge = exp(-(sbn + 0.15) * (sbn + 0.15) / 1.3) * smoothstep(0.05, 0.28, HW_BreakIn.y) * (1.0 - 0.65 * HW_BreakIn.w);
+                float lipT = smoothstep(0.15, 0.9, HW_BreakIn.z) * (1.0 - HW_BreakIn.w) * exp(-(sbn - 0.05) * (sbn - 0.05) / 0.30);
+                glow = max(glow, max(lipT, ridge * lerp(0.35, 1.0, facing) * lerp(0.45, 1.0, lowSun)));
+            }
+            float through = 0.38 + 0.62 * pow(saturate(dot(L, -V) * 0.5 + 0.5), 1.6);
+            rgb += lerp(float3(0.006, 0.040, 0.036), float3(0.104, 0.0410, 0.0085), lowSun) * dot(frame_.Light.directionalLightColor, float3(0.2126, 0.7152, 0.0722))
+                 * frame_.Light.directionalLightDiffuseFactor * glow * through * (1.0 - F) * lerp(0.3, 1.0, shadow) * lerp(1.0, HW_SampleCloudShadowDual(vertex.wposition), 0.8);
         }
         float shore = 0;
-        [branch] if (liquid && zShore > 0.015 && zShore < 1.85 && drySurf > 0.01 && (hwDebug & 1) == 0 && footprint < 0.95)
+        [branch] if (liquid && zShore > 0.015 && zShore < (HW_BreakIn.y > 0.03 ? 3.1 : 1.85) && drySurf > 0.01 && (hwDebug & 1) == 0 && footprint < 0.95)
         {
             if (!wake) textured = HW_HasFoamTex();
-            float phase = HW_SwashPhase >= 0.0 ? HW_SwashPhase : lerp(0.75, 1.05, saturate(u10 / 18.0)) * t;
+            float phase;
+            if (HW_SwashPhase >= 0.0) phase = HW_SwashPhase;
+            else { phase = fmod(HW_SHORE_W * t, 6.2831853); HW_SwashSet = sin(t * 0.23009711); }
+            if (dot(HW_ShoreInwardW, HW_ShoreInwardW) > 1e-4)
+            {
+                float2 sd = float2(dot(HW_ShoreInwardW, windS), dot(HW_ShoreInwardW, sideS));
+                float sdL2 = dot(sd, sd);
+                HW_ShoreDirP = sdL2 > 1e-6 ? sd * rsqrt(sdL2) : float2(1.0, 0.0);
+                HW_WindwardIn = saturate(0.5 + 0.5 * HW_ShoreDirP.x);
+            }
+            else
+            {
+                HW_ShoreDirP = float2(1.0, 0.0);
+                HW_WindwardIn = 0.75;
+            }
+            HW_ShoreSlopeP = float2(dot(HW_ShoreSlopeW, windS), dot(HW_ShoreSlopeW, sideS));
             shore = HW_CellularShore(zShore, p, phase, zShoreFw, cliffW, surgeCue, footprint, textured, HW_ShoreLace);
         }
         // 2026-10-23 the storm sea (HW_StormIn: Hopeless Water's GPU sea only): whitecaps and foam streaks by the wind, and the
         // light through the crests
         float stormTex = 1.0;
+        float seaThick = -1.0;                                  // the Fourier sea's caps: how thick their bubbles are (-1: not that sea)
         [branch] if (HW_StormIn.x > 0)
         {
             // foam is bubbles: a little texture in its white. 2026-10-24: filtered to its mean as a pixel outgrows its ~1 m cells (it
@@ -2328,13 +2735,18 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
             stormTex = 0.80 + 0.20 * lerp(bub, .5, bubFade);
             float hS = dot(vertex.wposition, up) - bd.Color.g;
             if (HW_StormIn.y <= 0) hS = 0;
-            foam = max(foam, HW_StormFoamCover(p, hS, t, footprint));
-            foam = max(foam, HW_FaceLace(gMesh, p, t, max(u10, HW_StormIn.x), footprint));
+            [branch] if (HW_CrestFoamIn >= 0)
+            {
+                float2 lace = HW_CrestLace(p, t, HW_CrestScoreIn, HW_CrestFoamIn, HW_StormIn.x, footprint, HW_HasFoamTex());
+                foam = lace.x; seaThick = lace.y;
+            }
+            else foam = max(max(foam, HW_FaceLace(gMesh, p, t, max(u10, HW_StormIn.x), footprint)), HW_StormFoamCover(p, hS, t, footprint));
         }
         else if (HW_CrestFoamIn >= 0)
         {
+            // Track 3 (EasyWaterscape): decouple crest foam edge smoothing from low-g choppiness damping
             float fftFoam = HW_CrestFoamIn * HW_FoamBreakup(p, t, 0.72, footprint);
-            fftFoam *= smoothstep(0.06, 0.18, fftFoam);
+            fftFoam *= smoothstep(0.04, 0.22, fftFoam);
             foam = max(foam, fftFoam);
         }
         [branch] if (wake)
@@ -2363,11 +2775,14 @@ float4 HW_WaterPixel(VsOut vertex, float linearDepth, float footprint)
             float rim = HW_FoamTap(uvR + Lplane * (0.14 / 7.0), foamLod, textured).r;
             relief = (baseRim - rim) * 0.32;
         }
-        float3 foamAlb = float3(.78, .82, .83) * stormTex;
+        float3 foamAlb = lerp(float3(.78, .82, .83) * stormTex, float3(.70, .75, .76), shore);
+        if (seaThick >= 0.0) foamAlb = lerp(lerp(float3(.40, .50, .52), float3(.74, .79, .80), seaThick), float3(.70, .75, .76), saturate(max(shore, ribbon)));   // a fresh breaking lip is close to white
         float3 foamLit = AmbientDiffuse(foamAlb, nFoam, -1) * frame_.Light.ambientDiffuseFactor
                      * (1.0 + min(relief, 0.0) * float3(1.0, 0.7, 0.35))
-                     + foamAlb / 3.14159265 * saturate(dot(nFoam, L) + relief) * frame_.Light.directionalLightColor
+                     + foamAlb / 3.14159265 * saturate(dot(nFoam, L) + relief) * frame_.Light.directionalLightColor * sunTone
                      * frame_.Light.directionalLightDiffuseFactor * shadow;
+        // bubbles pass the low sun on: foam between it and the eye glows, it does not go grey
+        foamLit += float3(0.030, 0.0120, 0.0024) * dot(frame_.Light.directionalLightColor, float3(0.2126, 0.7152, 0.0722)) * frame_.Light.directionalLightDiffuseFactor * lowSun * (0.35 + 0.65 * saturate(dot(L, -V))) * lerp(0.3, 1.0, shadow);
         if (liquid) foamLit += 0.18 * (sun + env * 0.25) * (1.0 - 0.65 * thickFoam);
         float coverFoam = max(foam, ribbon);
         rgb = lerp(rgb, foamLit, coverFoam);
@@ -2593,6 +3008,12 @@ float4 HW_SoftEdge(VsOut vertex, float linearDepth, float4 c)
         float knownF = saturate(vertex.hw_shore.y) * (1.0 - saturate((rngF - 250.0) / 150.0));
         float edgeSpan = lerp(0.20, 0.04, cliffF);
         float bodyEdge = smoothstep(0.0, edgeSpan, zF);
+        // rc3: on a known beach the sheet ends within 5 cm of depth, not in a 20 cm haze (the body is already clear there)
+        float beachW = knownF * (1.0 - cliffF);
+        bodyEdge = max(bodyEdge, smoothstep(0.0, 0.05, zF) * beachW);
+        float fadeB = max(depthFade, smoothstep(0.0, 0.05, zF) * beachW);
+        c *= fadeB / max(depthFade, 1e-3);
+        depthFade = fadeB;
         float lipEdge = bodyEdge;
         if (zF > 0.015 && HW_WetCover > 0.02)
             lipEdge = max(bodyEdge, smoothstep(0.0, edgeSpan, zF + (HW_ShoreLace - 0.5) * 0.10 * (1.0 - cliffF)));

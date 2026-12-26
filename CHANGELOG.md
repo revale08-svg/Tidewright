@@ -31,7 +31,15 @@
 
 All notable features, improvements, and bug fixes for this plugin are recorded here in reverse-chronological order.
 
-## [0.2.28] — 2026-12-24
+## [0.2.28] — 2026-12-26
+
+### Added & Improved (Synced from Discoverse v0.2.28 rc2–rc7 + Independent Review)
+- **Coastline, plunging breakers, and open-ocean look (`BillboardWater.hlsli`, `GpuShader.cs`, `ShoreWaveField.cs`, `FftSea.cs`, `GpuData.cs`, `WaveSpectrum.cs`, `RevaleWaterDetailAtlas.dds`):**
+  - Timed shore waves by signed waterline arrival distance (`ShoreWaveField.BuildArrival`, disjoint `t113` alpha = `distance + 64`) on a unified 5.12 s shore clock (`GpuWave4.ShoreWaveOmega`), eliminating depth-step square waves and syncing water, cliff spray, and companion wet sand.
+  - Added visual plunging/spilling breakers (`HW_BreakerState`, `HW_BreakerAt`, `HW_FoldShare`, `HW_UnfoldW`), cellular foam lace riding wave motion, low-sun amber translucency, cloud/shadow caustics retention (55% / 30%), real seabed depth out to 3.5–6 km, corrected mipmapped ripple atlases, and `UnderwaterEnvironment.hlsl` 2-pass gradient Voronoi (-1,100 ALU).
+  - Hardened `HW_ShoreFieldAt` with per-corner validity checks (`min(a..d.w) < 0.25`) and `[branch]` open-ocean gating (`-smG < 10.0`, `cellM` / `dSm` cutoffs) so offshore vertices skip shore loads and breaker math.
+  - Adjusted open-sea wind/swell spectrum (`SeaWind.cs`, `CalmWind.cs`, `WaveSpectrum.cs`) and fixed `SwimModel.JetpackAccel` (both `Water/Swim.cs` and `Hydro/Swim.cs`) so jetpacks with dampeners on no longer suffer double gravity when partially submerged while preserving dampeners-off buoyancy and underwater drag.
+  - Retained all Wave 2 PluginHub remediations verbatim (`RevRenderBus` thin facade + `<DependencyIds>`, `Tidewright/WaterSurfaceMap`, `UserDataPath`, world storage, disabled voxel ice / `BergIce`, MP net auth/allowlist, Jakaria MP gate, Dwate/Paradise fix, and CC0 audio provenance).
 
 ### Security
 - **Client network authentication & strict bounds validation (Viktor #531 Finding #5):**

@@ -160,6 +160,74 @@ static partial class Wave15Check
         long after = perThread ? FrameProbe.Alloc() : AppDomain.CurrentDomain.MonitoringTotalAllocatedMemorySize;
         Check(sum > 0 && after == before, "v0.2.16/17 warm basin and sea overlays, Hydro conversion and unchanged refresh allocate "
             + (after - before) + " B in 2048 calls each");
+        RunRc7ShoreArrivalAndJetpackChecks();
+    }
+
+    static float UnHalf(ushort h)
+    {
+        int e = (h >> 10) & 31, m = h & 1023;
+        double v = e == 0 ? m * Math.Pow(2, -24) : (1024 + m) * Math.Pow(2, e - 25);
+        return (float)((h & 0x8000) != 0 ? -v : v);
+    }
+
+    static void RunRc7ShoreArrivalAndJetpackChecks()
+    {
+        // Shore arrival is measured from the waterline, not local bed depth.
+        const int n = 40;
+        const double cell = 32.0, shoreAt = 611.0;
+        var grid = new TangentGrid(Vector3D.UnitY, 60000.0, cell, n);
+        var lake = new SheetLake { Grid = grid, Ground = new float[n * n], Wet = new bool[n * n], Level = 0f };
+        for (int y = 0; y < n; y++)
+            for (int x = 0; x < n; x++)
+            {
+                double ground = ((x + 0.5) * cell - shoreAt) * 0.02;
+                lake.Ground[x + n * y] = (float)ground;
+                lake.Wet[x + n * y] = ground < 0;
+            }
+        lake.PrepareGpuAndShore();
+        float worst = 0f, directionError = 0f;
+        for (int y = 8; y < n - 8; y++)
+            for (int x = 6; x < 30; x++)
+            {
+                int offset = (x + n * y) * 8;
+                float distance = UnHalf(BitConverter.ToUInt16(lake.GpuShoreBytes, offset + 6)) - ShoreWaveField.ArriveBias;
+                worst = Math.Max(worst, distance <= 1f - ShoreWaveField.ArriveBias ? 0f : (float)Math.Abs(distance - (shoreAt - (x + 0.5) * cell)));
+                directionError = Math.Max(directionError, Math.Abs(UnHalf(BitConverter.ToUInt16(lake.GpuShoreBytes, offset + 2)) - 1f));
+            }
+        Check(worst < 0.6f && directionError < 0.01f,
+            "rc7 shore arrival follows waterline distance on a 2% beach (worst " + worst.ToString("0.00")
+            + " m, direction error " + directionError.ToString("0.000") + ")");
+
+        // Dampeners-on jetpack exits chest-deep water without adding planet gravity twice;
+        // dampeners-off keeps buoyancy/drag, and the rule remains bounded at high gravity and on toggle.
+        var gravity = new Vector3(0, -24.5f, 0);
+        const float lift = 6f, dt = 1f / 60f;
+        float depth = 1.6f, velocityY = 0f, timeOut = 99f;
+        for (int step = 0; step < 600; step++)
+        {
+            var swim = SwimModel.Solve(new SwimIn { Gravity = gravity, Velocity = new Vector3(0, velocityY, 0),
+                Up = Vector3.Up, FeetDepth = depth, EyeDepth = depth - 1.6f, Height = 1.8f,
+                BodyMass = 100, Mass = 752.9f, ItemVolume = 0.4f, Jetpack = true, Density = 1000 });
+            Vector3 accel = depth > 0 ? SwimModel.JetpackAccel(gravity, swim, true) : gravity;
+            velocityY += (accel.Y + 24.5f + lift) * dt;
+            depth -= velocityY * dt;
+            if (depth <= 0) { timeOut = (step + 1) * dt; break; }
+        }
+        var deep = SwimModel.Solve(new SwimIn { Gravity = gravity, Velocity = new Vector3(5, 0, 0), Up = Vector3.Up,
+            FeetDepth = 6f, EyeDepth = 4.4f, Height = 1.8f, BodyMass = 100, Mass = 752.9f, ItemVolume = 0.4f,
+            Jetpack = true, Density = 1000 });
+        Vector3 dampenersOn = SwimModel.JetpackAccel(gravity, deep, true);
+        Vector3 dampenersOff = SwimModel.JetpackAccel(gravity, deep, false);
+        var oneG = SwimModel.Solve(new SwimIn { Gravity = new Vector3(0, -9.81f, 0), Velocity = Vector3.Zero,
+            Up = Vector3.Up, FeetDepth = 1.3f, EyeDepth = -0.3f, Height = 1.8f, BodyMass = 100, Mass = 100f,
+            Jetpack = true, Density = 1000 });
+        Vector3 toggleOn = SwimModel.JetpackAccel(new Vector3(0, -9.81f, 0), oneG, true);
+        Vector3 toggleOff = SwimModel.JetpackAccel(new Vector3(0, -9.81f, 0), oneG, false);
+        float airTime = (float)Math.Sqrt(2 * 1.6 / lift);
+        Check(timeOut < 1.6f * airTime && dampenersOn.X < -0.5f && Math.Abs(dampenersOn.Y + 24.5f) < 0.5f
+            && Math.Abs(dampenersOff.Y) < 5.0f && Math.Abs(toggleOn.Y + 9.81f) < 1e-3f
+            && toggleOff.Y > toggleOn.Y + 3.0f,
+            "rc7 jetpack exits water at high gravity in " + timeOut.ToString("0.00") + " s; dampeners-off buoyancy and toggle remain active");
     }
 
     static void RunV0217CliffChecks()

@@ -417,9 +417,9 @@ namespace HopelessWater
             // 2026-10-26 stage B part 2: Hydro's blocks by depth in its region (t49): a block's side (m), blocks a side, on
             if (R != null && f.Own != null) Put(Cb, ro + 40, (float)f.Own.BlockM, f.Own.NB, 1, 0);
             if (mode == 5)
-                Cb[ro + 43] = 1f + GpuWave4.SwashPhase01(f.Time, GpuWave4.SwashOmega(0.25f)) * (float)(2 * Math.PI);
+                Cb[ro + 43] = 1f + GpuWave4.SwashPhase01(f.Time, GpuWave4.ShoreWaveOmega) * (float)(2 * Math.PI);
             else if (b != null && b.Lake != null && b.Lake.Liquid == Liquids.WaterKind)
-                Cb[ro + 43] = 1f + GpuWave4.SwashPhase01(f.Time, GpuWave4.SwashOmega(GpuWave4.OceanSeaState(b.Lake))) * (float)(2 * Math.PI);
+                Cb[ro + 43] = 1f + GpuWave4.SwashPhase01(f.Time, GpuWave4.ShoreWaveOmega) * (float)(2 * Math.PI);
             // 2026-10-31 the water's type (WaterOptics): the river segments are river water; a body its own, set by GpuWater
             // v0.2.23: when the camera is off-body (b.EyeDepth <= -1e5) but physically above b.Level, pack -1000 m so HW_EyeUnder
             // stays strictly topside even on grazing horizon rings extended by DiscMinHeight (and abs(-1000) >> 0.45 keeps meniscus off).
@@ -433,7 +433,7 @@ namespace HopelessWater
             Put(Cb, ro + 48, mn, b != null && b.FftScale > 0f ? b.FftScale : 1f, b != null && b.CoastOn ? 1f : 0f, b != null ? b.FineSub : 0f);
             for (int i = 0; i < mn; i++) { var q = f.Mouths[i]; Put(Cb, ro + 52 + 4 * i, q.X, q.Y, q.Z, q.W); var a = f.MouthAx[i]; Put(Cb, ro + 52 + 4 * GpuMouths.Max + 4 * i, a.X, a.Y, a.Z, a.W); }
             // 2026-10-23 HW_Pass: drawn before the atmosphere (GpuWater.BeforeAtmosphere), writing the depth the atmosphere reads
-            Put(Cb, ro + 32, PrePass ? 1 : 0, PrePass ? PreNear : 0, mode == 3 && b != null ? b.DiscS0 : 0, mode == 3 && b != null ? DiscSectors : 0);
+            Put(Cb, ro + 32, PrePass ? 1 : 0, PrePass ? PreNear : 0, mode == 3 && b != null ? b.DiscS0 : 0, mode == 3 && b != null ? (b.DiscAll > 0 ? b.DiscAll : DiscSectors) : 0);
         }
 
         /// <summary>2026-10-23: set by GpuWater while it draws before the atmosphere; the range (m) it writes short of near the
@@ -450,6 +450,19 @@ namespace HopelessWater
         internal const int DiscSectors = 256;                 // the horizon's polygon: a sagitta of R (pi/256)^2/2 -- 3.5 m at 47 km
         internal const float DiscOver = 1.3f;                 // GpuShader HW_DISC_OVER: the shader's outer ring is HW_Draw.w x this
         internal const double DiscR0 = 0.3;                   // GpuShader HW_DISC_R0
+        // 2026-12-26 THE SEA'S OWN MESH. At 1.049 and 256 a cell was 2.5 m at 50 m and 5 m at 100: the chop had no shape there, only a painted
+        // slope, and the horizon was a 256-gon. For the Fourier sea under a low eye (the bodies' other discs stay as they were).
+        internal const int FineSectors = 512;
+        internal const double FineEyeHeight = 400.0;
+        const double FineG0 = 0.0129, FineG1 = 0.040, FineJ0 = 379, FineJr = 40;
+        /// <summary>GpuShader HW_FineRing: ring j's radius (m).</summary>
+        internal static double FineRing(double j)
+        {
+            double a = Math.Min(j, FineJ0), b = Math.Max(0, Math.Min(FineJr, j - FineJ0)), c = Math.Max(0, j - FineJ0 - FineJr);
+            return DiscR0 * Math.Exp(FineG0 * a + FineG0 * b + (FineG1 - FineG0) * b * b / (2 * FineJr) + FineG1 * c);
+        }
+        /// <summary>The rings that reach radius r x the shader's HW_DISC_OVER.</summary>
+        internal static int FineRings(double r) { int n = 16; while (n < 1000 && FineRing(n - 1) < r * DiscOver) n++; return n + 1; }
         internal const double DiscGrowth = 1.049;             // ring to ring: twice the arc between sectors (2 pi / 256), CHOSEN
         internal const double WakeDiscGrowth = 1.025;        // match the existing sector spacing near a ship wake
         internal const double DiscUnder = 4000;               // under the level: the surface seen from below out to this (m), CHOSEN
@@ -458,7 +471,10 @@ namespace HopelessWater
         /// <summary>The disc for a body at level (m from the centre) whose centre is rel from the eye: the outer ring's arc from the
         /// foot (m, the horizon's), the rings, and the window of sectors the view needs (first, how many; all of them when the
         /// nadir is in view or the window would be most of the circle). Pure: test/GpuCheck and the render kit use it as is.</summary>
-        internal static void Disc(Vector3D rel, double level, MatrixD view, double tanY, double aspect, out float rOut, out int rings, out int s0, out int drawn)
+        internal static void Disc(Vector3D rel, double level, MatrixD view, double tanY, double aspect, out float rOut, out int rings, out int s0, out int drawn) { int all; Disc(rel, level, view, tanY, aspect, false, out rOut, out rings, out s0, out drawn, out all); }
+
+        /// <summary>fine: the sea's denser mesh, taken while the eye is within FineEyeHeight of the surface. all: the sectors of the whole circle.</summary>
+        internal static void Disc(Vector3D rel, double level, MatrixD view, double tanY, double aspect, bool fine, out float rOut, out int rings, out int s0, out int drawn, out int all)
         {
             double D = rel.Length();
             double safeLevel = Math.Max(level, 1.0);
@@ -466,7 +482,9 @@ namespace HopelessWater
                 ? Math.Acos(Math.Min(1.0, level / Math.Max(D, level + DiscMinHeight)))
                 : Math.Min(Math.PI * 0.99, DiscUnder / safeLevel);
             rOut = (float)Math.Max(2.0 * DiscR0, level * th);
-            rings = DiscRingCount(rOut);
+            fine = fine && Math.Abs(D - level) < FineEyeHeight;
+            all = fine ? FineSectors : DiscSectors;
+            rings = fine ? FineRings(rOut) : DiscRingCount(rOut);
             var foot = D > 1e-9 ? -rel / D : Vector3D.Up;                                 // up at the eye: gravity's axis
             Vector3D a = Math.Abs(foot.Z) < 0.9 ? new Vector3D(0, 0, 1) : new Vector3D(1, 0, 0);   // GpuShader HW_Frame
             var t1 = Vector3D.Normalize(Vector3D.Cross(foot, a)); var t2 = Vector3D.Cross(foot, t1);
@@ -474,10 +492,10 @@ namespace HopelessWater
             double tanX = tanY * aspect;
             // the nadir in view: every sector
             var nad = -foot; double zf = Vector3D.Dot(nad, fwd);
-            if (zf > 0 && Math.Abs(Vector3D.Dot(nad, right)) / zf <= tanX * 1.15 && Math.Abs(Vector3D.Dot(nad, up)) / zf <= tanY * 1.15) { s0 = 0; drawn = DiscSectors; return; }
+            if (zf > 0 && Math.Abs(Vector3D.Dot(nad, right)) / zf <= tanX * 1.15 && Math.Abs(Vector3D.Dot(nad, up)) / zf <= tanY * 1.15) { s0 = 0; drawn = all; return; }
             // else the azimuths of the frustum's edges, round the forward one
             double phiF = Math.Atan2(Vector3D.Dot(fwd, t2), Vector3D.Dot(fwd, t1));
-            if (Math.Abs(Vector3D.Dot(fwd, foot)) > 0.999) { s0 = 0; drawn = DiscSectors; return; }
+            if (Math.Abs(Vector3D.Dot(fwd, foot)) > 0.999) { s0 = 0; drawn = all; return; }
             double lo = 0, hi = 0; const int E = 16;
             for (int e = 0; e < 4 * E; e++)
             {
@@ -485,18 +503,18 @@ namespace HopelessWater
                 double x = side == 0 ? u : side == 1 ? 1 : side == 2 ? -u : -1, y = side == 0 ? -1 : side == 1 ? u : side == 2 ? 1 : -u;
                 var d = fwd + right * (x * tanX * 1.15) + up * (y * tanY * 1.15);
                 double px = Vector3D.Dot(d, t1), py = Vector3D.Dot(d, t2);
-                if (px * px + py * py < 1e-12) { s0 = 0; drawn = DiscSectors; return; }
+                if (px * px + py * py < 1e-12) { s0 = 0; drawn = all; return; }
                 double dphi = Math.Atan2(py, px) - phiF;
                 while (dphi > Math.PI) dphi -= 2 * Math.PI; while (dphi < -Math.PI) dphi += 2 * Math.PI;
                 lo = Math.Min(lo, dphi); hi = Math.Max(hi, dphi);
             }
             double margin = 12 * Math.PI / 180;                                          // CHOSEN: waves' sideways reach, a frame's turn
             lo -= margin; hi += margin;
-            if (hi - lo > 1.6 * Math.PI) { s0 = 0; drawn = DiscSectors; return; }
-            double step = 2 * Math.PI / DiscSectors;
+            if (hi - lo > 1.6 * Math.PI) { s0 = 0; drawn = all; return; }
+            double step = 2 * Math.PI / all;
             int first = (int)Math.Floor((phiF + lo) / step), last = (int)Math.Ceiling((phiF + hi) / step);
-            drawn = Math.Min(DiscSectors, last - first + 1);
-            s0 = ((first % DiscSectors) + DiscSectors) % DiscSectors;
+            drawn = Math.Min(all, last - first + 1);
+            s0 = ((first % all) + all) % all;
         }
 
         internal static int DiscRingCount(float radius, bool wake = false)

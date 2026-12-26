@@ -204,13 +204,12 @@ namespace HopelessWater
                 Vector3 g0 = gravity;
                 if (!Evaluate(ch, st, gravity, v, false, true)) { st.Last = true; st.LastV = v; st.LastA = gravity; st.LastMode = "jetpack"; return; }
                 JetpackSteps++;
-                gravity = st.Out.Accel;
+                var jet = ch.JetpackComp;
+                gravity = SwimModel.JetpackAccel(g0, st.Out, jet != null && jet.DampenersTurnedOn);
                 // 0.6.3 (Revale, measured in his playtest): the suit's dampeners already thrust against the full
                 // gravity, and the swim step had also replaced that gravity with buoyancy -- both cancelled the
-                // weight, and the lift left over threw the swimmer out of the water. With the dampeners on, the
-                // planet's gravity goes back in for them to cancel; what is left is the water's own push.
-                var jet = ch.JetpackComp;
-                if (jet != null && jet.DampenersTurnedOn) gravity += g0;
+                // weight, and the lift left over threw the swimmer out of the water. SwimModel.JetpackAccel: with the dampeners on,
+                // the planet's gravity once, for them to cancel, and the water's drag.
                 st.Last = true; st.LastV = v; st.LastA = gravity; st.LastMode = "water, jetpack";
             }
             catch (Exception ex) { Trip("the jetpack step", ex); }
@@ -229,11 +228,37 @@ namespace HopelessWater
             return true;
         }
 
+        /// <summary>Game-free: resolve real 1x planet hydrostatic gravity (m/s^2) instead of Keen's 2x CharacterGravityMultiplier
+        /// proxy gravity (MyCharacterProxy.m_gravity during walking/swimming).</summary>
+        internal static double HydrostaticGravity(double proxyGravityMag, bool jetpack, float charGravityMult, double naturalGravityMag = double.NaN)
+        {
+            if (!double.IsNaN(naturalGravityMag) && !double.IsInfinity(naturalGravityMag) && naturalGravityMag > 1e-4)
+                return naturalGravityMag;
+            if (!jetpack && charGravityMult > 1e-3f)
+                return proxyGravityMag / charGravityMult;
+            return proxyGravityMag;
+        }
+
+        /// <summary>Game-free: true when simulating a remote character on a listen server (where built tiles only
+        /// exist around the host player), so unbuilt coarse lakes stay available for that remote swimmer.</summary>
+        internal static bool AllowCoarseLakeForCharacter(bool multiplayer, bool isDedicated, bool isLocalPlayerCharacter)
+        {
+            return multiplayer && !isDedicated && !isLocalPlayerCharacter;
+        }
+
+        static bool IsRemoteCharacterOnListenHost(MyCharacter ch)
+        {
+            if (!HopelessWorlds.Net.Multiplayer || HopelessWorlds.Net.Dedicated || ch == null) return false;
+            var session = MyAPIGateway.Session;
+            var localCh = session != null && session.LocalHumanPlayer != null ? session.LocalHumanPlayer.Character as MyCharacter : null;
+            return AllowCoarseLakeForCharacter(true, false, ReferenceEquals(ch, localCh));
+        }
+
         /// <summary>Fill st.In / st.Out for this character; false if it is not in the water.</summary>
         static bool Evaluate(MyCharacter ch, State st, Vector3 g, Vector3 v, bool supported, bool jetpack)
         {
             Vector3D feet = ch.PositionComp.GetPosition();
-            var w = WaterBody.ForceAtBody(feet);    // 2026-10-29 the calm level in multiplayer (the server swims him too)
+            var w = WaterBody.ForceAtBody(feet, IsRemoteCharacterOnListenHost(ch));    // 2026-10-29 the calm level in multiplayer (the server swims him too)
             bool was = st.InWater;
             st.W = w;
             // 2026-10-28: on frozen water a character stands on the voxel ice, whose top is the level plus a freeboard of a few cm and is
@@ -286,7 +311,10 @@ namespace HopelessWater
             };
             st.In.Stuck = HopelessWorlds.SwimModel.Track(ref st.Hold, st.In);   // 2026-10-31 pushing into a bank
             st.Out = SwimModel.Solve(st.In);
-            CharacterSurvival.StepCharacter(ch, st.W, st.In.EyeDepth, st.In.HelmetClosed, g.Length(), SwimModel.Step);
+            double natG = double.NaN;
+            try { natG = MyGravityProviderSystem.CalculateNaturalGravityInPoint(feet).Length(); } catch { }
+            double pressureG = HydrostaticGravity(g.Length(), jetpack, Sandbox.Game.MyPerGameSettings.CharacterGravityMultiplier, natG);
+            CharacterSurvival.StepCharacter(ch, st.W, st.In.EyeDepth, st.In.HelmetClosed, pressureG, SwimModel.Step);
             if (MyAPIGateway.Session != null && MyAPIGateway.Session.ControlledObject != null && ReferenceEquals(MyAPIGateway.Session.ControlledObject.Entity, ch))
                 st.Probe.Step(st.In, st.Out, _clock.ElapsedMilliseconds / 1000.0, Log.Line);   // 2026-10-30 probes: helmet, Shift, mode, time to pace/stop
             Publish(ch, st, v, jetpack, st.In.Supported, true);   // 2026-10-30 for the animations (worlds/SwimBridge)
@@ -371,7 +399,7 @@ namespace HopelessWater
                 if (ch != null)
                 {
                     Vector3D eye = ch.GetHeadMatrix(false, true, false, false, false).Translation;
-                    var w = WaterBody.ForceAtBody(eye);
+                    var w = WaterBody.ForceAtBody(eye, IsRemoteCharacterOnListenHost(ch));
                     bool helmetClosed = ch.OxygenComponent != null && ch.OxygenComponent.HelmetEnabled;
                     if (w.Hit && w.Depth > 0 && !HopelessWorlds.DryRoom.Inside(eye))
                     {

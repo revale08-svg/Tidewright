@@ -34,7 +34,7 @@ namespace HopelessWater
         // 2026-12-13 (0.1.3): t53 (the falls), t54 (Hydro's mesh) and t55 (the diffuse particles) are the water's already, so the new reads
         // sit above every other band (Biosphere t45/t56-59, Cosmos t60-64, Weather t65-72, the engine t99-108): the global coast-height
         // field (CoastField), the fine shore atlas's cell index and its blocks (SheetLake.FineBlock / FineAtlas). All under 128.
-        internal const int CoastSlot = 110, FineIdxSlot = 111, FineAtlasSlot = 112;
+        internal const int CoastSlot = 110, FineIdxSlot = 111, FineAtlasSlot = 112, ShoreFieldSlot = 113;
         internal const int MaxWaves = 14;     // WaveSpectrum.Bins
         internal const int WaveSets = 2;      // the body's waves and the ones it is fading out of (WaterLake.OldWaves)
 
@@ -64,6 +64,8 @@ namespace HopelessWater
               + "    nointerpolation float4 hw_bd2 : TEXCOORD10;\n"
               + "    float4 hw_shore : TEXCOORD4;\n"           // Wave 4E: cliffWeight, knownBedWeight, surgeCue, 0
               + "    nointerpolation float4 hw_body : TEXCOORD11;\n"
+              + "    float2 hw_sm : TEXCOORD14;\n"             // 2026-12-26 the shore waves' phase in space (HW_ShorePhase), -1: none here
+              + "    float4 hw_brk : TEXCOORD13;\n"            // 2026-12-26 the shore's breaker: (sb, Hb, P, B) of HW_BreakerState
               + "    float4 hw_rest : TEXCOORD12;\n"           // 2026-10-23 the Fourier sea: the rest point (plane, from the camera's) and the mesh cell
               + s.Substring(close);
             // HW_GpuBd after the buffer's declaration (before anything reads it)
@@ -231,6 +233,9 @@ Texture2D<float> HW_CoastH : register(t110);
 // (m, clamped +-64), the band cells only. HW_FineIdx: per cell 0 or block + 1; HW_FineAtlas: 64 blocks a row, blocks sub x sub texels.
 Texture2D<uint> HW_FineIdx : register(t111);
 Texture2D<float> HW_FineAtlas : register(t112);
+// Track 1 (Fluid Flux 2.0 + EasyWaterscape CoastMaker): 2-pass tight-bay smoothed shore distance & shore-inward unit direction
+// uploaded once per tile swap (R=smoothDistM, G=inwardX, B=inwardY, A=signed distance to the waterline + 64, 0: none). Disjoint RevRenderBus slot t113.
+Texture2D<float4> HW_ShoreField : register(t113);
 struct HW_Patch { float4 box; float4 lvl; float4 bd0; float4 bd1; float4 bd2; };
 StructuredBuffer<HW_Patch> HW_Patches : register(t44);
 // a river's segment (the shared FarRivers' ribbon, node to downstream node, GpuRivers.cs): a, b its two ends from the planet's
@@ -528,7 +533,7 @@ float4 HW_FftBreak(float2 rel)
 // rest point's screen derivatives (dx, dy, m): the mean slope m, the slope variance v under it (E[s^2] - E[s]^2, both axes) and
 // the mean foam f (cascade 0's), blended between the pair's fields. At a footprint under a texel this is the bilinear field.
 static float HW_ReadsNow = 0, HW_ReadsWas = 0;   // HW_PROF_COUNT (the render kit only): filtered reads a pixel, now and before the cut
-void HW_FftLeanAt(int c, float2 rel, float2 dx, float2 dy, bool wantFoam, out float2 m, out float v, out float f)
+void HW_FftLeanAt(int c, float2 rel, float2 dx, float2 dy, bool wantFoam, out float2 m, out float v, out float2 f)
 {
     // 2026-10-23: explicit levels, not SampleGrad: the test device's gradient sampling did not give the trilinear result for an
     // isotropic footprint (GpuCheck L, mode -3), SampleLevel did (mode -2). The footprint's anisotropy up to 2:1 is two taps along
@@ -560,7 +565,7 @@ void HW_FftLeanAt(int c, float2 rel, float2 dx, float2 dy, bool wantFoam, out fl
     float n = two ? 0.5 : 1; a *= n; b *= n;
     m = a.xy;
     v = max(a.z - a.x * a.x, 0) + max(a.w - a.y * a.y, 0);
-    f = b.y;
+    f = b.yz;                                                     // the foam left behind (cascade 0), the crest score
 }
 
 // 2026-10-23 NO TILE REPEATS (owner: 'the tiling is horrible' / 'dont hide them. fix them'). A cascade is one N x N tile; read far
@@ -601,7 +606,7 @@ float HW_LeanLod(int c, float2 dx, float2 dy)
     float major = max(lx, ly), minor = min(lx, ly);
     return log2(max(major > 1.5 * minor ? max(0.5 * major, minor) : major, 1e-6));
 }
-void HW_FftLeanHex(int c, float2 abs, float2 rel, float2 dx, float2 dy, out float2 m, out float v, out float f)
+void HW_FftLeanHex(int c, float2 abs, float2 rel, float2 dx, float2 dy, out float2 m, out float v, out float2 f)
 {
     m = 0; v = 0; f = 0;
     {
@@ -611,7 +616,7 @@ void HW_FftLeanHex(int c, float2 abs, float2 rel, float2 dx, float2 dy, out floa
 #ifndef HW_PROF_NOCUT
     [branch] if (HW_LeanLod(c, dx, dy) >= log2(HW_FFT_N))
     {
-        HW_FftLeanAt(c, rel, dx, dy, c == 0, m, v, f);              // the tile's mean: any offset gives it
+        HW_FftLeanAt(c, rel, dx, dy, c < 2, m, v, f);              // the tile's mean: any offset gives it
         return;
     }
 #endif
@@ -623,11 +628,13 @@ void HW_FftLeanHex(int c, float2 abs, float2 rel, float2 dx, float2 dy, out floa
 #ifndef HW_PROF_NOCUT
     w = max(w - HW_HEX_CUT, 0); w /= max(w.x + w.y + w.z, 1e-6);
 #endif
-    float2 mi; float ai, fi;
-    [branch] if (w.x > 0) { HW_FftLeanAt(c, rel + HW_HexOffset(v1, c) * L, dx, dy, c == 0, mi, ai, fi); m += w.x * mi; v += w.x * ai; f += w.x * fi; }
-    [branch] if (w.y > 0) { HW_FftLeanAt(c, rel + HW_HexOffset(v2, c) * L, dx, dy, c == 0, mi, ai, fi); m += w.y * mi; v += w.y * ai; f += w.y * fi; }
-    [branch] if (w.z > 0) { HW_FftLeanAt(c, rel + HW_HexOffset(v3, c) * L, dx, dy, c == 0, mi, ai, fi); m += w.z * mi; v += w.z * ai; f += w.z * fi; }
-    m /= sqrt(max(dot(w, w), 1e-6));                                 // variance-preserving: the slope field is near Gaussian
+    float2 mi, fi; float ai;
+    [branch] if (w.x > 0) { HW_FftLeanAt(c, rel + HW_HexOffset(v1, c) * L, dx, dy, c < 2, mi, ai, fi); m += w.x * mi; v += w.x * ai; f += w.x * fi; }
+    [branch] if (w.y > 0) { HW_FftLeanAt(c, rel + HW_HexOffset(v2, c) * L, dx, dy, c < 2, mi, ai, fi); m += w.y * mi; v += w.y * ai; f += w.y * fi; }
+    [branch] if (w.z > 0) { HW_FftLeanAt(c, rel + HW_HexOffset(v3, c) * L, dx, dy, c < 2, mi, ai, fi); m += w.z * mi; v += w.z * ai; f += w.z * fi; }
+    float hexN = 1.0 / sqrt(max(dot(w, w), 1e-6));
+    f.y *= hexN;
+    m *= hexN;                                 // variance-preserving: the slope field is near Gaussian
 }
 
 // The tile's plane point (gnomonic, TangentGrid.UV x Cell) of a planet direction, and the camera's
@@ -786,6 +793,29 @@ float HW_TileBed(float2 q, float coarseRel, bool shoreOn, float shoreG)
     return max(0.0, -lerp(coarseRel, shoreG, w));
 }
 
+// Bilinear Load of the tile-baked smoothed shore distance/inward-direction map (t113, zero extra samplers).
+float4 HW_ShoreFieldAt(float2 q)
+{
+    uint sw, sh;
+    HW_ShoreField.GetDimensions(sw, sh);
+    if (sw < 2u || sh < 2u || HW_E1.w <= 0.0) return float4(-1.0, 0.0, 0.0, 0.0);
+    float2 uv = q / HW_E1.w - 0.5;
+    int2 c0 = int2((int)floor(uv.x), (int)floor(uv.y));
+    float2 f = saturate(uv - float2(c0));
+    int2 maxC = int2((int)sw - 1, (int)sh - 1);
+    int2 p00 = clamp(c0, int2(0, 0), maxC);
+    int2 p10 = clamp(c0 + int2(1, 0), int2(0, 0), maxC);
+    int2 p01 = clamp(c0 + int2(0, 1), int2(0, 0), maxC);
+    int2 p11 = clamp(c0 + int2(1, 1), int2(0, 0), maxC);
+    float4 a = HW_ShoreField.Load(int3(p00, 0));
+    float4 b = HW_ShoreField.Load(int3(p10, 0));
+    float4 c = HW_ShoreField.Load(int3(p01, 0));
+    float4 d = HW_ShoreField.Load(int3(p11, 0));
+    float4 r = lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+    if (!all(isfinite(r)) || min(min(a.w, b.w), min(c.w, d.w)) < 0.25) return float4(-1.0, 0.0, 0.0, 0.0);
+    return r;
+}
+
 // The shore's calm depth (m) in the fine band: the bed under the point and the least bed within 6 m all round (8 directions), averaged --
 // isotropic, so the calm no longer jumps along the tile's axes (the 8 / 12 m diamond of the wet bits), and 0 where the bed reaches the level.
 float HW_FineShoreD(float2 q, float coarseRel, float bedHere)
@@ -806,6 +836,24 @@ float HW_FineShoreD(float2 q, float coarseRel, float bedHere)
         lo = min(lo, max(0.0, -gk));
     }
     return 0.5 * (bedHere + lo);
+}
+
+// 2026-12-26 THE SEABED THE SHORE WAVES FEEL: its mean over a wave's own footprint (m over the level, below it negative). The bed under one point is
+// a 2 m grid beside 32 m cells; a breaker's height and its breaking followed every facet of it.
+float HW_ShoreSmooth(float2 q, float coarseRel, float here)
+{
+    float gcx, gcy, gci;
+    float gc = HW_TileGroundAt(q, gcx, gcy, gci), sum = 0.16 * here;
+    [unroll] for (int k = 0; k < 6; k++)
+    {
+        float a = k * 1.04719755;
+        float2 qp = q + float2(cos(a), sin(a)) * 5.0;
+        float px, py, pi2, gk; float2 gg;
+        float cqp = coarseRel + HW_TileGroundAt(qp, px, py, pi2) - gc;
+        if (!HW_FineGroundAt(qp, cqp, gk, gg)) gk = cqp;
+        sum += 0.14 * gk;
+    }
+    return sum;
 }
 
 static const float HW_GRID_MARGIN = 1.2;
@@ -830,6 +878,7 @@ void HW_SprayRing(uint inst, uint n, out uint cand, out uint part, out int2 ij, 
     bool hole = r > 0 && ij.x >= -q && ij.x < q && ij.y >= -q && ij.y < q;
     skip = hole || part >= HW_SprayParts(r);
 }
+static const uint HW_FINE_SECTORS = 512u;       // GpuData.FineSectors: the sea's denser mesh
 static const float HW_DISC_R0 = 0.3;           // m: the near disc's first ring (its centre is the camera's foot)
 static const float HW_DISC_OVER = 1.3;         // the disc's rings reach 1.3 x the radius the grid leaves to it, and it is drawn after the
                                                // grid: at a grazing view a few cm between the two meshes' heights moves where a ray meets
@@ -941,6 +990,64 @@ VsOut HW_SprayFft(uint vid, float3 c, float level)
 static const float HW_SAG_CELL = 150.0;
 static const float HW_DEPTH_BIAS = 5e-5;     // explained by __pixel_shader's sag note; the raster depth carries it too (SV_DepthLessEqual)
 static const uint HW_STRIP_EXTRA = 2;
+// 2026-12-26 the sea's own rings (GpuData.FineRing, number for number): 1.3 % apart to 40 m, where the breakers are and the chop has a shape,
+// easing to 4 % over the next 40 rings. x: ring j's radius (m), y: the spacing there over the radius. At 1.3 % to the horizon the far half
+// of the vertices drew waves under a pixel.
+float2 HW_FineRing(float j)
+{
+    const float g0 = 0.0129, g1 = 0.040, j0 = 379.0, jr = 40.0;
+    float a = min(j, j0), b = clamp(j - j0, 0.0, jr), c = max(j - j0 - jr, 0.0);
+    return float2(0.3 * exp(g0 * a + g0 * b + (g1 - g0) * b * b / (2.0 * jr) + g1 * c), g0 + (g1 - g0) * b / jr);
+}
+
+// 2026-12-26 THE PLUNGING BREAKER (owner: waves that fall into themselves). A height field cannot overhang, but this surface is a mesh of
+// moved points: where the crest is carried shoreward faster than the water in front of it, the sheet folds over it. The push is a narrow
+// lobe a little behind the crest line (after Fournier and Reeves 1986, where the orbits lag; a co-developer's Genesis build does the same
+// with a lagged sine), and the lip then falls. sb: metres seaward of the crest line (negative: in front of it, shoreward). Hb: its
+// height (m). P: how far it has thrown its lip, B: how far it has collapsed into a bore. x: moved shoreward (m), y: raised (m).
+float2 HW_BreakerAt(float sb, float Hb, float P, float B)
+{
+    // the mesh's points drawn toward the crest: 2.6 times as many where the lip is, none lost (the push below is told of it)
+    float s = sb * (1.0 - 0.62 * (1.0 - 0.7 * B) * exp(-(sb * sb) / (9.0 * Hb * Hb)));
+    float back = max(s, 0.0) / (lerp(2.9, 2.2, P) * Hb), front = max(-s, 0.0) / (lerp(1.7, 0.72, P) * lerp(1.0, 1.7, B) * Hb);
+    float eta = exp(-back * back - front * front);
+    float l = (s - 0.12 * Hb) / (0.46 * Hb), tip = (s + 0.02 * Hb) / (0.27 * Hb);
+    float thrown = P * (1.0 - smoothstep(0.0, 0.55, B));             // the lip is down before the bore runs: no folded shards in the white water
+    return float2(sb - s + 1.42 * Hb * thrown * exp(-l * l), Hb * (eta * (1.0 - 0.42 * B) - 0.46 * thrown * thrown * exp(-tip * tip)));
+}
+// Where the crest line is and what the wave is doing at a point of the shore: D the distance to the waterline (m, ShoreWaveField.BuildArrival),
+// d the bed's depth there (HW_ShoreSmooth), sl its slope, ph the shore clock, Hs the sea's height, q the place on the tile (m), cyc: whole turns
+// of the clock so far. (sb, Hb, P, B); Hb 0: no breaker here.
+// 2026-12-26, measured on the owner's reference (Fluid Flux 2.0 Coastline, 0:04-0:45): 25 to 40 cm high at the break, 8 to 10 m apart, running at
+// 2.5 to 3 m/s. The phase is the time a wave takes from D to the shore over a plain beach (c^2 = g (0.035 D + 0.1)): the same speed on every sand.
+float HW_ShoreC2(float D) { return 0.343 * max(D, 0.0) + 0.98; }
+// (past the waterline the sheet swings up and back nearly as one: at a wave's own pace strips of water marched up the sand by themselves)
+float HW_ShorePhase(float D, float2 q)
+{
+    return HW_SHORE_W * (5.8309 * (sqrt(HW_ShoreC2(D)) - 0.98995) + 0.16 * max(D, -14.0) * (D < 0 ? 1.0 : 0.0)) + 1.5 * (HW_Noise(q * 0.045 + 3.1) - 0.5) + 0.5 * (HW_Noise(q * 0.13 + 1.7) - 0.5);
+}
+float4 HW_BreakerState(float D, float Fs, float d, float sl, float ph, float Hs, float2 q, float cyc, float cellM)
+{
+    float F = Fs + ph, turn = floor(F / 6.2831853 + 0.5), f = F - 6.2831853 * turn;
+    float sb = f * sqrt(HW_ShoreC2(D)) / HW_SHORE_W;
+    // THE BREAK OPENS IN ONE PLACE AND SPREADS. Each wave (its own count, so no two alike) has its own field of weak spots along the crest;
+    // where that is strongest it breaks first, in deeper water, and the break runs outward from there until the pieces meet as one line.
+    float n = fmod(cyc + turn + 4096.0, 4096.0);
+    float2 seed = float2(frac(n * 0.61803), frac(n * 0.75488)) * 61.0;
+    float weak = smoothstep(0.18, 0.82, 0.75 * HW_Noise(q * 0.075 + seed) + 0.25 * HW_Noise(q * 0.21 - seed));
+    // waves come in sets: about one in three is small and slips by without breaking (the owner: too many of them)
+    float strong = lerp(0.42, 1.0, smoothstep(0.18, 0.55, frac(n * 0.38197 + 0.3 * HW_Noise(q * 0.02 + 7.7))));
+    float H0 = lerp(0.24, 1.05, saturate((Hs - 0.5) / 3.5)) * lerp(0.80, 1.15, weak) * strong;
+    float dn = d / H0, db = dn - 0.95 * (weak - 0.5);
+    float Hb = H0 * smoothstep(6.0, 2.3, dn) * smoothstep(0.10, 0.40, d);
+    Hb *= 1.0 - smoothstep(2.1, 2.8, abs(f));                          // none half way to the next wave: sb changes sign there, and a triangle across it would pass through 0
+    Hb = min(Hb, 0.85 * d) * (1.0 - smoothstep(0.55, 1.4, cellM)) * (1.0 - smoothstep(0.35, 0.6, sl));
+    float P = smoothstep(2.35, 1.75, db);
+    return float4(sb, max(Hb, 0.0), P, smoothstep(1.65, 0.95, db));
+}
+// How far a crest may throw its lip here. The lip is a quarter of the wave's height: with fewer than three cells across it the fold was one
+// upright wall. Past that distance the wave steepens and spills instead (as the reference's knee-high ones do).
+float HW_FoldShare(float Hb, float cellM) { return 1.0 - smoothstep(0.10, 0.26, cellM / max(Hb, 0.05)); }
 uint2 HW_StripIJ(uint vid, uint cols)
 {
     uint row = 2 * (cols + 1), per = row + HW_STRIP_EXTRA;
@@ -1113,6 +1220,9 @@ VsOut __vertex_shader(uint vid : SV_VertexID, uint iid : SV_InstanceID)
         uint2 ij = HW_StripIJ(vid, drawnS);                       // x sector (in the window), y ring (a strip)
         float rNear = HW_Draw.w * HW_DISC_OVER;                   // the outermost ring
         float r = ij.y == 0 ? 0 : HW_DISC_R0 * pow(rNear / HW_DISC_R0, (ij.y - 1) / (float)(rings - 1));
+        bool fineRings = sectors == HW_FINE_SECTORS;
+        float2 fr = fineRings && ij.y > 0 ? HW_FineRing(ij.y - 1.0) : 0;
+        if (fineRings) r = fr.x;
         float a = ((uint)HW_Pass.z + ij.x) % sectors / (float)sectors * 6.2831853;
         float3 foot = normalize(-c);
         float3 f1, f2; HW_Frame(foot, f1, f2);
@@ -1120,6 +1230,7 @@ VsOut __vertex_shader(uint vid : SV_VertexID, uint iid : SV_InstanceID)
         float3 dirD = normalize(foot * cos(th) + (f1 * cos(a) + f2 * sin(a)) * sin(th));
         // the cell: the ring spacing or the arc between sectors there, whichever is longer
         float ratio = pow(rNear / HW_DISC_R0, 1.0 / max(1.0, rings - 1.0));
+        if (fineRings) ratio = 1.0 + max(fr.y, 0.0129);
         cellM = max(max(r, HW_DISC_R0) * (ratio - 1), max(r, HW_DISC_R0) * 6.2831853 / sectors);
         // lifted by its cell's sag (cell^2 / 8 R): the flat triangles then lie on or above the sphere, never under it, so the pixel's
         // own sphere point (__pixel_shader) is never nearer than the triangle -- what SV_DepthLessEqual needs to keep early depth
@@ -1172,12 +1283,12 @@ VsOut __vertex_shader(uint vid : SV_VertexID, uint iid : SV_InstanceID)
     float3 up = dirW;
     // the body's waves (WaveSet.Height), in its tile's plane; the bed depth and the ice of its tile where the point is on it
         float h = 0, gxP = 0, gyP = 0; float2 chop = 0; float4 restV = 0; float fftA = 1;
-        float cliffW = 0, knownBed = 0, surgeCue = 0, waterDepth = 0;
+        float cliffW = 0, knownBed = 0, surgeCue = 0, waterDepth = 0, shoreRb = 0;
         if (HW_Cam.w > 0.5 && flatWaves < 0.5)
         {
             float2 q = HW_TilePlane(dirW);
             float2 rel = q - HW_Cam.xy;
-            waterDepth = HW_Cam.z; float depthX = 0, depthY = 0, ice = 0, shoreD = -1;
+            waterDepth = HW_Cam.z; float depthX = 0, depthY = 0, ice = 0, shoreD = -1, smG = -1;
             if (HW_InTile(q))
             {
             float gdx, gdy;
@@ -1191,6 +1302,7 @@ VsOut __vertex_shader(uint vid : SV_VertexID, uint iid : SV_InstanceID)
             float cliffMaskV = fineV ? smoothstep(0.8, 1.8, length(gradFine)) : 0.0;
             float gFineEff = vMinC < 0.0 ? lerp(gFine, min(gFine, min(vMinC, -0.5)), cliffMaskV) : gFine;
             if (fineV) { ground = gFineEff + lvRel; gdx = gradFine.x; gdy = gradFine.y; }
+            shoreRb = ground - lvRel;
             float bedSlope = length(float2(gdx, gdy));
             cliffW = smoothstep(0.8, 1.2, bedSlope);
             float bed = max(0, (level - HW_Up.w) - ground);
@@ -1198,6 +1310,8 @@ VsOut __vertex_shader(uint vid : SV_VertexID, uint iid : SV_InstanceID)
             bd0.w = bed;                                    // the depth to the bed (the emitter's Color.a)
             shoreD = bed;                                   // 2026-10-25 the Fourier sea's shore reads the bed only where the tile knows it
             if (fineV) shoreD = HW_FineShoreD(q, coarseRel, bed);   // the continuous, isotropic shore calm
+            smG = shoreRb;
+            [branch] if (HW_RegOwn.w > 0.5 && cellM < 1.5 && shoreRb > -7.5 && shoreRb < 2.0) smG = HW_ShoreSmooth(q, coarseRel, shoreRb);
             // outside the fine blocks the calm is the bed itself: continuous and isotropic (the 4 / 8 / 12 m cardinal wet-bit clamps made a stair)
         }
         h = HW_Waves(rel.x, rel.y, cellM, waterDepth, depthX, depthY, gxP, gyP);
@@ -1240,6 +1354,48 @@ VsOut __vertex_shader(uint vid : SV_VertexID, uint iid : SV_InstanceID)
             keep = keep * keep * (3.0 - 2.0 * keep);
             h *= keep;
             chop *= keep;
+            // Track 1 (Fluid Flux 2.0, Polish #1): visual-only shoaling crest + swash run-up onto beach sand; +ph propagates crests shoreward.
+            // 2026-12-26: the wave itself is now HW_BreakerAt's -- it steepens, throws its lip over, falls into itself and runs in as a bore.
+            o.hw_sm = float2(0.0, -1.0);
+            [branch] if (HW_RegOwn.w > 0.5 && -smG < 10.0)
+            {
+                float ph = HW_RegOwn.w - 1.0;
+                float cyc = floor((HW_SHORE_W * HW_Bd2.w - ph) / 6.2831853 + 0.5);
+                float gl = length(float2(depthX, depthY)), dSm = max(-smG, 0.0);
+                float4 sfV = HW_ShoreFieldAt(q);                                   // (a tile with no shore has no map and no shore waves)
+                bool map = sfV.w > 0.5;
+                [branch] if (map)
+                {
+                    float2 inl = dot(sfV.yz, sfV.yz) > 1e-4 ? normalize(sfV.yz) : float2(0, 0);
+                    float D = sfV.w - 64.0, Fs = HW_ShorePhase(D, q);
+                    o.hw_sm = float2(Fs, 1.0);
+                    [branch] if (cellM < 1.45 && dSm < 8.5)
+                    {
+                        o.hw_brk = HW_BreakerState(D, Fs, dSm, gl, ph, HW_FftShore.x, q, cyc, cellM);
+                        [branch] if (o.hw_brk.y > 0.02)
+                        {
+                            float4 bk = o.hw_brk; float e = 0.06 * bk.y; bk.z *= HW_FoldShare(bk.y, cellM);
+                            float in0 = smoothstep(0.02, 0.10, bk.y), calmB = lerp(1.0, 0.55, in0);
+                            float2 b0 = HW_BreakerAt(bk.x, bk.y, bk.z, bk.w), bIn = HW_BreakerAt(bk.x - e, bk.y, bk.z, bk.w), bOut = HW_BreakerAt(bk.x + e, bk.y, bk.z, bk.w);
+                            h = h * calmB + b0.y; chop = chop * calmB + inl * b0.x;
+                            // the folded sheet's own normal, in the plane of its travel; a face past the vertical is held just short of it (a slope cannot say more)
+                            float2 nB = normalize(float2(bOut.y - bIn.y, 2.0 * e + bIn.x - bOut.x));
+                            float sB = -nB.x / max(nB.y, 0.30);
+                            gxP = gxP * calmB + inl.x * sB; gyP = gyP * calmB + inl.y * sB;
+                        }
+                    }
+                    // the thin sheet that runs up the sand
+                    [branch] if (cellM < 2.05 && dSm < 0.95)
+                    {
+                        float f = Fs + ph, fSkew = f + 0.42 * sin(f) - 0.34 * (1.0 - cos(f)), u = 0.5 + 0.5 * cos(fSkew);
+                        float A = (lerp(0.06, 0.16, saturate(HW_FftShore.x / 1.5)) + 0.24 * smoothstep(1.5, 4.5, HW_FftShore.x)) * (1.0 - smoothstep(0.6, 2.0, cellM)) * (1.0 - cliffW) * (1.0 - smoothstep(0.25, 0.9, dSm));
+                        float land = 1.0 - smoothstep(0.0, 0.46, max(shoreRb, 0.0));
+                        h += A * u * u * land;
+                        float dh = A * land * u * sin(fSkew) * (1.0 + 0.42 * cos(f) - 0.34 * sin(f)) * HW_SHORE_W * (D < 0 ? 0.16 : 1.0 / sqrt(HW_ShoreC2(D)));   // the phase falls toward the land
+                        gxP += dh * inl.x; gyP += dh * inl.y;
+                    }
+                }
+            }
         }
         h += wN * surfV.x * calm; gxP += wN * surfV.y * calm; gyP += wN * surfV.z * calm;   // the model's surface is the water's own (no Lagrangian move); 2026-11-09 calmed by the river's jet as the rest
         // 2026-10-24 the interaction field (GpuWake): its height, from the windows this vertex's cell can carry (the slope is the
@@ -1510,12 +1666,41 @@ void __pixel_shader(VsOut vertex, out float4 accumTarget : SV_TARGET0, out float
         cliffMask = shoreOn ? smoothstep(0.8, 1.8, cliffSlope) : 0.0;
         shoreEdgeG = (shoreOn && shoreMinC < 0.0) ? lerp(shoreG, min(shoreG, min(shoreMinC, -0.5)), cliffMask) : shoreG;
         HW_FineBedIn = HW_TileBed(qC, coarseRel, shoreOn, shoreEdgeG);
+        float4 sf = HW_ShoreFieldAt(qC);
+        HW_ShoreDistIn = sf.w > 0.5 ? max(sf.x, 0.0) : -1.0;
+        if (sf.w > 0.5)
+        {
+            float3 shW = HW_E1.xyz * sf.y + HW_E2.xyz * sf.z;
+            float shL2 = dot(shW, shW);
+            HW_ShoreInwardW = shL2 > 1e-6 ? shW * rsqrt(shL2) : float3(0, 0, 0);
+        }
+        else HW_ShoreInwardW = float3(0, 0, 0);
+        HW_ShoreSlopeW = shoreOn ? (HW_E1.xyz * shoreGr.x + HW_E2.xyz * shoreGr.y) : float3(0, 0, 0);
+    }
+    else
+    {
+        HW_ShoreDistIn = -1.0;
+        HW_ShoreInwardW = float3(0, 0, 0);
+        HW_ShoreSlopeW = float3(0, 0, 0);
     }
     // Steep carved rock tucks coverage behind its Z-depth-tested face; gentle banks retain the real ground.
     float shoreAA = min(fwidth(shoreEdgeG), 2.0);
     HW_SwashPhase = HW_RegOwn.w - 1.0;
+    HW_BreakIn = vertex.hw_brk;
+    HW_ShoreSmIn = HW_RegOwn.w > 0.5 && inTile ? vertex.hw_sm : float2(0.0, -1.0);
+    HW_UnfoldW = 0;
+    [branch] if (vertex.hw_brk.y > 0.03 && HW_Cam.w > 0.5)
+    {
+        // on a breaker the water's own pattern is read where the water came from: by its place in space it was smeared down the steep face
+        float2 dq = HW_Cam.xy + vertex.hw_rest.xy - qC;
+        HW_UnfoldW = (HW_E1.xyz * dq.x + HW_E2.xyz * dq.y) * smoothstep(0.03, 0.12, vertex.hw_brk.y);
+    }
+    HW_SwashSet = sin(HW_Bd2.w * 0.23009711); // 150 cycles / 4096 s: wrap-free 3-5 wave-set envelope (H2)
+    float phRun = HW_SwashPhase + (HW_ShoreSmIn.y > 0.0 ? HW_ShoreSmIn.x : 0.0) + 0.5 * saturate(vertex.hw_shore.z);   // up as the crest comes in, here
+    float phRunSkew = phRun + 0.42 * sin(phRun) - 0.34 * (1.0 - cos(phRun));
+    float runSetEnv = 0.62 + 0.38 * (0.5 + 0.5 * HW_SwashSet);
     float shoreRunup = HW_SwashPhase >= 0.0
-        ? lerp(0.18, 0.46, 0.5 + 0.5 * sin(HW_SwashPhase + 0.5 * saturate(vertex.hw_shore.z)))
+        ? lerp(0.18, 0.46, (0.5 + 0.5 * cos(phRunSkew)) * runSetEnv)
         : 0.35;
     shoreRunup = lerp(shoreRunup, 0.35, cliffMask);
     float shoreCov = shoreOn ? 1.0 - smoothstep(0.0, shoreRunup + shoreAA, shoreEdgeG) : -1.0;
@@ -1592,23 +1777,22 @@ void __pixel_shader(VsOut vertex, out float4 accumTarget : SV_TARGET0, out float
         float2 absP = HW_Cam.xy + rest;                               // the point in the tile's plane: fixed to the sea, not the camera
         float3 wV = HW_FftWeights(vertex.hw_rest.z);
         float shoreA = saturate(1 - vertex.hw_rest.w);                    // 2026-10-25 the shore's scale on the sea (the vertex's HW_FftShoreScale)
-        float2 sAdd = 0; float vAdd = 0, foam = 0;
+        float2 sAdd = 0; float vAdd = 0, foam = 0, crest = 0;
         [unroll] for (int c = 0; c < 3; c++)
         {
             // the vertex's simulated cascade fades out as the pixel's hex-tiled one fades in, uncorrelated: power-complementary
             // weights (wV^2 + w^2 = 1) keep the slope variance through the hand-over
             float w = sqrt(saturate(1 - wV[c] * wV[c]));
-            float2 m = 0; float v = 0, f = 0;
+            float2 m = 0, f = 0; float v = 0;
             // (only what is used is read: the hex-tiled cascade where the vertex does not carry it all, the simulated foam where it does)
             if (w > 0) HW_FftLeanHex(c, absP, rest, rdx, rdy, m, v, f);
             sAdd += w * m; vAdd += w * w * v;
-            if (c == 0)
-            {
-                // the foam sits on the crests drawn: the simulated field's where the vertex carries cascade 0, the hex-tiled one's past it
-                float fP = 0;
-                if (wV[0] > 0) { float2 mP; float vP; HW_FftLeanAt(0, rest, rdx, rdy, true, mP, vP, fP); }
-                foam = f + (fP - f) * wV[0];
-            }
+            // the foam and the pinched crests sit on the waves drawn: the simulated field's where the vertex carries the cascade, the
+            // hex-tiled one's past it
+            float2 fP = 0;
+            if (c < 2 && wV[c] > 0) { float2 mP; float vP; HW_FftLeanAt(c, rest, rdx, rdy, true, mP, vP, fP); }
+            if (c == 0) foam = f.x + (fP.x - f.x) * wV[0];
+            crest += w * f.y + wV[c] * fP.y;
         }
         // shoreA is the waterline fade (HW_FftShelf), 1 across the shelf. The last fraction of a metre still loses its slope.
         float lift = smoothstep(0.06, 0.18, shoreA);
@@ -1625,6 +1809,7 @@ void __pixel_shader(VsOut vertex, out float4 accumTarget : SV_TARGET0, out float
         float3 gW = HW_E1.xyz * sAdd.x + HW_E2.xyz * sAdd.y; gW -= dot(gW, upP) * upP;
         vertex.texcoord += float2(dot(gW, f1), dot(gW, f2));
         HW_CrestFoamIn = foam;
+        HW_CrestScoreIn = crest * saturate(4 * shoreA) * saturate(fftScalePx);
     }
 #endif
     // 2026-10-24 THE INTERACTION FIELD (GpuWake: wakes, displacement, downwash, splash rings): its slope at this pixel, from the

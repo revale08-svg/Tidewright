@@ -1,4 +1,4 @@
-// HOPELESS WATER -- the water surface material. Written for Hopeless Water by ToothlessOneX (Hopeless
+// HOPELESS WATER -- the water surface material. Written for Hopeless Water by David Mulkey (Hopeless
 // Engineering), 2026. The engine compiles this file itself, through its own material-shader path, with
 // the same pass templates as its stock materials (see ShaderBridge.cs for how it is reached).
 

@@ -327,5 +327,16 @@ namespace HopelessWorlds
                    : diving ? "dive" : i.HelmetClosed ? (v > 0.1f ? "glide" : "hover") : (o.Tread.LengthSquared() > 1f ? (v > 0.1f ? "hold" : "tread") : "glide");
             return o;
         }
+
+        /// <summary>
+        /// The acceleration handed to the game for a character on the jetpack in water. Dampeners off: all of it (weight, buoyancy, drag). Dampeners
+        /// on: they thrust against the planet's gravity by themselves, so that gravity and the water's drag. 2026-12-26: o.Accel already holds the
+        /// weight, and the planet's gravity was put in again on top; the two only balanced with the body all under. Waist deep the jetpack fought
+        /// nearly twice the planet's pull and hung at the surface (the owner's log: Space held, 0.3 to 1 m/s).
+        /// </summary>
+        public static Vector3 JetpackAccel(Vector3 gravity, SwimOut o, bool dampeners)
+        {
+            return dampeners ? gravity + o.Drag / Math.Max(1f, o.Inertia) : o.Accel;
+        }
     }
 }

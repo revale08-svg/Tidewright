@@ -372,20 +372,20 @@ internal struct WaterSample
             try { return ForForce(HydroLink.At(p)); } finally { _calm = false; }
         }
         /// <summary>The same for Water's own bodies only (WaterBody.At): the swimmer and his breath.</summary>
-        internal static WaterSample ForceAtBody(Vector3D p)
+        internal static WaterSample ForceAtBody(Vector3D p, bool allowCoarseLakes = false)
         {
-            if (!HopelessWorlds.Net.Multiplayer) return At(p);
+            if (!HopelessWorlds.Net.Multiplayer) return At(p, allowCoarseLakes);
             _calm = true;
-            try { return ForForce(At(p)); } finally { _calm = false; }
+            try { return ForForce(At(p, allowCoarseLakes)); } finally { _calm = false; }
         }
         [ThreadStatic] static bool _calm;
 
-        internal static WaterSample At(Vector3D p)
+        internal static WaterSample At(Vector3D p, bool allowCoarseLakes = false)
         {
             Interlocked.Increment(ref Queries);
             var best = new WaterSample { Depth = double.NaN, Body = -2 };
             // 2026-10-26 stage B part 2: over a block of Hydro's region that Hydro owns by depth (the shallows), the manifest's bodies are
-            // Hydro's to swim (HydroLink.At then asks Hydro's SurfaceAt, which answers there): one swimmer, as one surface is drawn
+            // Hydro's to swim (HydroLink.At then asks for Hydro's SurfaceAt there): one swimmer, as one surface is drawn.
             var own = HydroLink.Own; bool aside = own != null && own.At(p);
             foreach (var e in _snap)
             {
@@ -396,18 +396,19 @@ internal struct WaterSample
             }
             WaterSample ringS;
             if (best.Hit) { Interlocked.Increment(ref Hits); if (best.Frozen) Interlocked.Increment(ref FrozenHits); }
-            else if (RingWater.At(p, out ringS)) { Interlocked.Increment(ref Hits); return ringS; }   // 2026-11-10 a ringworld's water (Hopeless Ring)
+            else if (RingWater.At(p, out ringS)) { Interlocked.Increment(ref Hits); return ringS; }
             else
             {
                 bool inLakeTile, inSeaTile;
                 InTiles(p, out inLakeTile, out inSeaTile);
-                // 2026-12-24 TrackB: always consult Still; suppress the still result ONLY if that specific manifest body has a built/dry tile covering p (fixes Dwate 20k lakes hiding sea/other lakes)
+                // Keep the body-specific tile test: on dense-planet manifests, a neighboring lake tile must not hide
+                // an unbuilt Dwate/Paradise lake or the open sea.
                 WaterSample still;
-                if (SheetLakes.Still(p, out still, !inSeaTile))
+                if (SheetLakes.Still(p, out still, !inSeaTile, allowCoarseLakes))
                 {
                     if (!HasTileForBody(p, still.Body, still.PlanetId))
                     {
-                        PlanetWater.Freeze(ref still);                       // the manifest's ice where no tile is built (2026-10-28)
+                        PlanetWater.Freeze(ref still);
                         Interlocked.Increment(ref Hits); if (still.Frozen) Interlocked.Increment(ref FrozenHits);
                         return still;
                     }
