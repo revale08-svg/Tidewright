@@ -8,15 +8,15 @@
 //              the late player opens the same hole at the same stage of refreezing. A player keeps breaks that arrive before his own
 //              region's ice exists and lays them when it begins.
 //  10 HELLO    a player's plugin to the server when its world has loaded; 2026-10-31: with its version, build and voxel material table
-//              (worlds/NetHello). The server logs it and answers with
+//              (worlds/NetHello), and a random nonce. The server logs it and answers with
+//  15 TOKEN    2026-12-27 (Viktor #531): the player's nonce and his 128-bit session token (worlds/Net; the same token as on Water's
+//              channel). A player takes no token that does not echo his nonce. Every other message from the server starts with the token.
 //  11 VERSION  the server's own. Either side that finds a difference says so (chat on the player's side, WARNING in both logs).
 //  12 REQUEST  2026-10-31 (must-ship 5): a player's world-changing /hydro command (worlds/NetRelay), with where he stands and aims.
 //  13 REPLY    the server's answer to that player.
 //  14 EXEC     the server ran a player's command: every player's plugin runs the same command at the same aim point, so each machine's
 //              own simulation gets the same water (Hydro's rivers run on every machine; only their decisions are the server's).
-//  15 TOKEN    2026-12-24 (Viktor #531): 128-bit CSPRNG session token sent server->client on Hello; all subsequent server->client messages
-//              are unicast with token prefix for authentication against SE relay spoofing.
-// Channel 0x4848 ("HH"). The first byte is the kind.
+// Channel 0x4848 ("HH"). The first byte (after the token) is the kind.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -131,7 +131,7 @@ namespace HopelessHydro
                 _session = s; _helloSent = false; _nextClock = 0; _nextWatch = 0; _mine = null;
                 Net.ClockOffset = 0; Net.ClockFromServer = false; Net.Listen(Channel, OnMessage);
                 Breaks.Items.Clear(); Waiting.Clear(); VersionNote = "no answer yet";
-                // Note: Net.ClearTokens() is called by WaterNet on session change; HydroNet shares the token store
+                Net.BeginSession(s);                                    // shared with WaterNet
             }
             if (Waiting.Count > 0) LayWaiting();
             if (!Net.Multiplayer) return;
@@ -142,7 +142,7 @@ namespace HopelessHydro
                 if (now >= _nextClock) { _nextClock = now + 10; SendToAllClientsWithToken(ClockBytes()); }
                 if (Net.Dedicated && now >= _nextWatch) { _nextWatch = now + 30; WatchRegion(now); }
             }
-            else if (!_helloSent) { _helloSent = true; Net.ToServer(Channel, Mine().Bytes(Hello)); Last = "said hello to the server: " + Mine().Describe(); Log.Line("net: " + Last); }
+            else if (!_helloSent) { _helloSent = true; Net.ToServer(Channel, Mine().Bytes(Hello, Net.ClientNonce())); Last = "said hello to the server: " + Mine().Describe(); Log.Line("net: " + Last); }
         }
 
         // ------------------------------------------------------------------ per-client token-authenticated unicast (Viktor #531)
@@ -162,11 +162,11 @@ namespace HopelessHydro
             }
         }
 
-        /// <summary>Server: send message to one client, prepending their token.</summary>
+        /// <summary>Server: send message to one client, prepending their token. Without one he could not tell it from a forgery: not sent.</summary>
         static void SendToClientWithToken(byte[] payload, ulong steamId)
         {
             var token = Net.GetClientToken(steamId);
-            if (token == null) { Net.ToPlayer(Channel, payload, steamId); return; }
+            if (token == null) return;
             var msg = new byte[Net.TokenLength + payload.Length];
             Buffer.BlockCopy(token, 0, msg, 0, Net.TokenLength);
             Buffer.BlockCopy(payload, 0, msg, Net.TokenLength, payload.Length);
@@ -257,20 +257,10 @@ namespace HopelessHydro
                     Hellos++;
                     var theirs = NetHello.Read(b); string bad = NetHello.Mismatch(Mine(), theirs);
                     Log.Line("net: player " + sender + " joined with " + (theirs != null ? theirs.Describe() : "an older Hopeless Hydro (no version in its hello)") + (bad != null ? " -- WARNING " + bad : " (matches the server)"));
-                    // Generate and send session token (shared with WaterNet, only generate if WaterNet hasn't already)
-                    var existingToken = Net.GetClientToken(sender);
-                    if (existingToken == null)
-                    {
-                        var token = Net.GenerateClientToken(sender);
-                        if (token != null)
-                        {
-                            var tokenMsg = new byte[1 + Net.TokenLength];
-                            tokenMsg[0] = Token;
-                            Buffer.BlockCopy(token, 0, tokenMsg, 1, Net.TokenLength);
-                            Net.ToPlayer(Channel, tokenMsg, sender);  // Token sent without prefix (bootstrapping)
-                        }
-                    }
-                    Net.ToPlayer(Channel, Mine().Bytes(Version), sender);
+                    var token = Net.IssueClientToken(sender, theirs != null ? theirs.Nonce : null);
+                    if (token == null) { Last = "a player said hello without a nonce (" + sender + "): not synchronized"; Log.Line("net: " + Last); return; }
+                    Net.ToPlayer(Channel, Net.TokenMessage(Token, theirs.Nonce, token), sender);
+                    SendToClientWithToken(Mine().Bytes(Version), sender);
                     SendToClientWithToken(ClockBytes(), sender);
                     Breaks.Refresh(SampleIce);
                     SendToClientWithToken(Breaks.Bytes(History), sender);
@@ -279,41 +269,26 @@ namespace HopelessHydro
                 else if (b[0] == Request) ServerRequest(b, sender);
                 return;
             }
-            // Client: first check for bootstrap messages (Token, Version) that don't require token validation
-            if (b[0] == Token && b.Length == 1 + Net.TokenLength)
+            // A player: only messages behind our token, and the TOKEN that echoes our nonce (Viktor #531)
+            if (!Net.FixedTimeEquals(Net.GetMyToken(), b, 0) || b.Length < Net.TokenLength + 1)
             {
+                if (b[0] != Token || !Net.AcceptToken(b)) { Rejected++; return; }
                 TokensIn++;
-                var token = new byte[Net.TokenLength];
-                Buffer.BlockCopy(b, 1, token, 0, Net.TokenLength);
-                Net.SetMyToken(token);
-                Log.Line("net: received session token from server (hydro channel)");
+                Log.Line("net: session token accepted (hydro channel)");
                 return;
             }
-            if (b[0] == Version)
-            {
-                var server = NetHello.Read(b); string bad = NetHello.Mismatch(server, Mine());
-                VersionNote = bad == null ? "the server runs the same build (" + Mine().Describe() + ")" : "WARNING " + bad;
-                Log.Line("net: " + VersionNote);
-                if (bad != null) Plugin.Say("THE SERVER RUNS ANOTHER Tidewright: " + bad);
-                return;
-            }
-            // All other server->client messages require token validation (Viktor #531 Fix A)
-            var myToken = Net.GetMyToken();
-            if (myToken == null || b.Length < Net.TokenLength + 1)
-            {
-                Rejected++;
-                return;
-            }
-            if (!Net.VerifySessionToken(myToken, b, 0))
-            {
-                Rejected++;
-                return;
-            }
-            // Token valid — process the actual message after the token
             byte kind = b[Net.TokenLength];
             int payloadStart = Net.TokenLength + 1;
             switch (kind)
             {
+                case Version:
+                {
+                    var server = NetHello.Read(b, payloadStart); string bad = NetHello.Mismatch(server, Mine());
+                    VersionNote = bad == null ? "the server runs the same build (" + Mine().Describe() + ")" : "WARNING " + bad;
+                    Log.Line("net: " + VersionNote);
+                    if (bad != null) Plugin.Say("THE SERVER RUNS ANOTHER Tidewright: " + bad);
+                    break;
+                }
                 case Clock:
                 {
                     if (b.Length < payloadStart + 8) return;
@@ -353,8 +328,7 @@ namespace HopelessHydro
                 case Exec:
                 {
                     var q = NetRequest.Read(b, payloadStart); if (q == null) return;
-                    // Viktor #531 Fix B: enforce strict allowlist of Exec verbs
-                    if (!Net.IsAllowedClientExecVerb(q.Text))
+                    if (!ExecAllowed(q.Text))
                     {
                         Rejected++;
                         Log.Line("net: rejected disallowed Exec verb: " + q.Text);
@@ -367,6 +341,9 @@ namespace HopelessHydro
                 }
             }
         }
+
+        /// <summary>A player: may the server's EXEC run this here? The same rule by which the server takes a REQUEST.</summary>
+        internal static bool ExecAllowed(string text) { return Plugin.Changes(NetRelay.Verbs(text, Brand.Command)); }
 
         /// <summary>A player's plugin: send a world-changing command to the server.</summary>
         internal static void SendRequest(NetRequest q) { Requests++; Net.ToServer(Channel, q.Bytes(Request)); }
@@ -383,18 +360,18 @@ namespace HopelessHydro
             var q = NetRequest.Read(b); if (q == null) return;
             var a = NetRelay.Verbs(q.Text, Brand.Command);
             string level;
-            if (!Plugin.Changes(a)) { Net.ToPlayer(Channel, NetRelay.TextBytes(Reply, "the server runs only world-changing " + Brand.Command + " commands; that one runs on your own plugin"), sender); return; }
+            if (!Plugin.Changes(a)) { SendToClientWithToken(NetRelay.TextBytes(Reply, "the server runs only world-changing " + Brand.Command + " commands; that one runs on your own plugin"), sender); return; }
             if (!NetRelay.Allowed(sender, out level))
             {
                 Refused++; Log.Line("net: REFUSED '" + q.Text + "' from player " + sender + " (promote level " + level + "; needs Admin)");
-                Net.ToPlayer(Channel, NetRelay.TextBytes(Reply, "the server refused '" + q.Text + "': only an admin may change the water (your level: " + level + ")"), sender);
+                SendToClientWithToken(NetRelay.TextBytes(Reply, "the server refused '" + q.Text + "': only an admin may change the water (your level: " + level + ")"), sender);
                 return;
             }
             Requests++;
             if (double.IsNaN(q.Pos.X)) q.Pos = NetRelay.PlayerPosition(sender);
             string reply = Plugin.RunFor(q);
             Log.Line("net: ran '" + q.Text + "' for player " + sender + " (" + level + "): " + reply);
-            Net.ToPlayer(Channel, NetRelay.TextBytes(Reply, "server: " + reply), sender);
+            SendToClientWithToken(NetRelay.TextBytes(Reply, "server: " + reply), sender);
             SendToAllClientsWithToken(q.Bytes(Exec));  // Viktor #531: use token-authenticated unicast
         }
 

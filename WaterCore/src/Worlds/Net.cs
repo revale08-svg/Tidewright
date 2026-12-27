@@ -37,70 +37,131 @@ namespace HopelessWorlds
         /// <summary>A player's plugin in a multiplayer game (not the server).</summary>
         internal static bool Client { get { return Multiplayer && !Authority; } }
 
-        // ------------------------------------------------------------------ session token authentication (Viktor #531 Finding #5)
-        // A malicious client can call SendMessageToOthers on our channels; SE relays it so receivers see fromServer=true.
-        // Fix: per-client 128-bit CSPRNG session token, sent unicast; clients validate token in constant-time before accepting.
+        // ------------------------------------------------------------------ session token authentication (Viktor #531)
+        // A malicious client can call SendMessageToOthers on our channels; SE relays it, so receivers see fromServer=true.
+        // A player's HELLO goes to the server only (SendMessageToServer) and carries a random nonce no other player sees. The server
+        // answers with TOKEN (that nonce, a random per-player token) and puts the token in front of every later message. A player
+        // takes a token only when it echoes his nonce, and any other message only behind that token.
 
         internal const int TokenLength = 16;
-        static readonly Dictionary<ulong, byte[]> _clientTokens = new Dictionary<ulong, byte[]>();
-        static byte[] _myToken;  // client's own token received from server
+        sealed class ClientAuth { public byte[] Nonce, Token; }
+        static readonly Dictionary<ulong, ClientAuth> _clients = new Dictionary<ulong, ClientAuth>();   // the server's
+        static byte[] _myNonce, _myToken;                               // a player's
         static readonly object _tokenLock = new object();
         static RNGCryptoServiceProvider _rng;
+        static object _authSession;
+        static Sandbox.Game.Multiplayer.MyPlayerCollection _hookedPlayers;
 
-        /// <summary>True when singleplayer, listen-server host, or MP client that received a valid server Hello/token reply.
-        /// Reset to false on session unload. Gates client-only swim/buoyancy/gameplay and WaterModSuppressor MP logic.</summary>
+        /// <summary>True for single player, a host, and a player whose server answered his nonce (AcceptToken). False again when the
+        /// session ends.</summary>
         internal static volatile bool ServerConfirmed;
 
-        /// <summary>Server: generate and store a 16-byte CSPRNG token for a client, return it for unicast.</summary>
-        internal static byte[] GenerateClientToken(ulong steamId)
+        /// <summary>May this machine change the game's own movement and breath for water? Single player and the server always; a
+        /// player only on a server confirmed to run Tidewright (elsewhere Water Mod or the plain game decides).</summary>
+        internal static bool SimAllowed { get { return Sandbox.Game.Multiplayer.Sync.IsServer || ServerConfirmed; } }
+
+        /// <summary>A new world: fresh nonce and tokens. Water and Hydro both call it on their first tick in a session; the second call
+        /// does nothing, so whichever ticks first can already say hello.</summary>
+        internal static void BeginSession(Sandbox.Game.World.MySession s)
         {
-            if (!Authority) return null;
+            if (ReferenceEquals(s, _authSession)) return;
+            EndSession();
+            _authSession = s;
+            bool server = Sandbox.Game.Multiplayer.Sync.IsServer;
+            ServerConfirmed = server;
+            if (!server || s.Players == null) return;
+            _hookedPlayers = s.Players;
+            _hookedPlayers.PlayerRemoved += OnPlayerRemoved;
+        }
+
+        internal static void EndSession()
+        {
+            if (_hookedPlayers != null) { _hookedPlayers.PlayerRemoved -= OnPlayerRemoved; _hookedPlayers = null; }
+            _authSession = null;
+            ResetAuth();
+        }
+
+        internal static void ResetAuth()
+        {
+            lock (_tokenLock) { _clients.Clear(); _myNonce = null; _myToken = null; }
+            ServerConfirmed = false;
+        }
+
+        static void OnPlayerRemoved(Sandbox.Game.World.MyPlayer.PlayerId id)
+        {
+            if (id.SerialId == 0) RemoveClientToken(id.SteamId);        // other serials are bots, not the player himself
+        }
+
+        static byte[] RandomBytes()                                     // under _tokenLock
+        {
+            if (_rng == null) _rng = new RNGCryptoServiceProvider();
+            var b = new byte[TokenLength]; _rng.GetBytes(b); return b;
+        }
+
+        /// <summary>A player: this session's nonce, for the hello (the same one on both channels).</summary>
+        internal static byte[] ClientNonce()
+        {
+            lock (_tokenLock) { if (_myNonce == null) _myNonce = RandomBytes(); return _myNonce; }
+        }
+
+        /// <summary>The server: the token for a player's hello. The same nonce (his other channel's hello) gets the same token; a new one
+        /// (he joined again) a new token. Null without a valid nonce.</summary>
+        internal static byte[] IssueClientToken(ulong steamId, byte[] nonce)
+        {
+            if (!Authority || nonce == null || nonce.Length != TokenLength) return null;
             lock (_tokenLock)
             {
-                if (_rng == null) _rng = new RNGCryptoServiceProvider();
-                var token = new byte[TokenLength];
-                _rng.GetBytes(token);
-                _clientTokens[steamId] = token;
-                return token;
+                ClientAuth c;
+                if (_clients.TryGetValue(steamId, out c) && FixedTimeEquals(c.Nonce, nonce, 0)) return c.Token;
+                c = new ClientAuth { Nonce = nonce, Token = RandomBytes() };
+                _clients[steamId] = c;
+                return c.Token;
             }
         }
 
-        /// <summary>Server: get the stored token for a client (null if not registered).</summary>
+        /// <summary>The server: a player's token (null: he has not said hello, or has left).</summary>
         internal static byte[] GetClientToken(ulong steamId)
         {
-            lock (_tokenLock)
-            {
-                byte[] token;
-                return _clientTokens.TryGetValue(steamId, out token) ? token : null;
-            }
+            lock (_tokenLock) { ClientAuth c; return _clients.TryGetValue(steamId, out c) ? c.Token : null; }
         }
 
-        /// <summary>Server: remove token when player leaves.</summary>
         internal static void RemoveClientToken(ulong steamId)
         {
-            lock (_tokenLock) { _clientTokens.Remove(steamId); }
+            lock (_tokenLock) { _clients.Remove(steamId); }
         }
 
-        /// <summary>Client: store the token received from server.</summary>
-        internal static void SetMyToken(byte[] token)
+        /// <summary>The TOKEN message: kind, the player's nonce, his token.</summary>
+        internal static byte[] TokenMessage(byte kind, byte[] nonce, byte[] token)
         {
-            if (token == null || token.Length != TokenLength) return;
+            var b = new byte[1 + 2 * TokenLength]; b[0] = kind;
+            Buffer.BlockCopy(nonce, 0, b, 1, TokenLength);
+            Buffer.BlockCopy(token, 0, b, 1 + TokenLength, TokenLength);
+            return b;
+        }
+
+        /// <summary>A player: take the token of a TOKEN message if it echoes this session's nonce. Otherwise nothing changes.</summary>
+        internal static bool AcceptToken(byte[] b)
+        {
+            if (b == null || b.Length != 1 + 2 * TokenLength) return false;
             lock (_tokenLock)
             {
-                _myToken = new byte[TokenLength];
-                Buffer.BlockCopy(token, 0, _myToken, 0, TokenLength);
+                if (!FixedTimeEquals(_myNonce, b, 1)) return false;
+                var token = new byte[TokenLength];
+                Buffer.BlockCopy(b, 1 + TokenLength, token, 0, TokenLength);
+                _myToken = token;
                 ServerConfirmed = true;
+                return true;
             }
         }
 
-        /// <summary>Client: get our stored token (null if none).</summary>
+        /// <summary>A player: our token (null if none).</summary>
         internal static byte[] GetMyToken()
         {
             lock (_tokenLock) { return _myToken; }
         }
 
-        /// <summary>Constant-time comparison to prevent timing attacks. Returns true if equal.</summary>
-        internal static bool VerifySessionToken(byte[] expected, byte[] actual, int actualOffset)
+        /// <summary>TokenLength bytes of actual, from the offset, against expected; the time does not depend on where they differ.</summary>
+        internal static bool FixedTimeEquals(byte[] expected, byte[] actual, int actualOffset)
         {
             if (expected == null || actual == null) return false;
             if (actualOffset < 0 || actualOffset + TokenLength > actual.Length) return false;
@@ -111,21 +172,10 @@ namespace HopelessWorlds
             return diff == 0;
         }
 
-        /// <summary>Clear all tokens on session unload.</summary>
-        internal static void ClearTokens()
-        {
-            lock (_tokenLock)
-            {
-                _clientTokens.Clear();
-                _myToken = null;
-            }
-            ServerConfirmed = Authority;  // SP/host stays confirmed; MP client resets to false
-        }
-
-        /// <summary>Get all connected client steam IDs with tokens (for per-client unicast).</summary>
+        /// <summary>The server: every player with a token.</summary>
         internal static List<ulong> GetTokenizedClients()
         {
-            lock (_tokenLock) { return new List<ulong>(_clientTokens.Keys); }
+            lock (_tokenLock) { return new List<ulong>(_clients.Keys); }
         }
 
         // ------------------------------------------------------------------ bounds validation helpers (Viktor #531)
@@ -142,34 +192,6 @@ namespace HopelessWorlds
             if (bitsOffset < 0 || bitsLen < 0) return false;
             if (bitsOffset + bitsLen > payloadLen) return false;
             return true;
-        }
-
-        static readonly HashSet<string> _allowedExecVerbs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "fill", "clear", "flow", "dam", "undam", "drain", "flood", "level", "remove", "add", "source", "sink"
-        };
-
-        /// <summary>Check if an Exec verb is in the allowed server->client sync allowlist.</summary>
-        internal static bool IsAllowedClientExecVerb(string cmd)
-        {
-            if (string.IsNullOrEmpty(cmd)) return false;
-            var parts = cmd.Trim().Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length == 0) return false;
-            string verb = parts[0];
-            // Explicit blocklist of dangerous verbs
-            if (verb.Equals("map", StringComparison.OrdinalIgnoreCase)) return false;
-            if (verb.Equals("dump", StringComparison.OrdinalIgnoreCase)) return false;
-            if (verb.Equals("save", StringComparison.OrdinalIgnoreCase)) return false;
-            if (verb.Equals("export", StringComparison.OrdinalIgnoreCase)) return false;
-            if (verb.Equals("import", StringComparison.OrdinalIgnoreCase)) return false;
-            if (verb.Equals("load", StringComparison.OrdinalIgnoreCase)) return false;
-            if (verb.Equals("exec", StringComparison.OrdinalIgnoreCase)) return false;
-            if (verb.Equals("run", StringComparison.OrdinalIgnoreCase)) return false;
-            if (verb.Equals("script", StringComparison.OrdinalIgnoreCase)) return false;
-            if (verb.Equals("debug", StringComparison.OrdinalIgnoreCase)) return false;
-            if (verb.Equals("diag", StringComparison.OrdinalIgnoreCase)) return false;
-            if (verb.Equals("diagnostic", StringComparison.OrdinalIgnoreCase)) return false;
-            return _allowedExecVerbs.Contains(verb);
         }
 
         /// <summary>Validate a double value: finite and within sane range.</summary>

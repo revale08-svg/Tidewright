@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using HopelessWater;
@@ -161,6 +162,108 @@ static partial class Wave15Check
         Check(sum > 0 && after == before, "v0.2.16/17 warm basin and sea overlays, Hydro conversion and unchanged refresh allocate "
             + (after - before) + " B in 2048 calls each");
         RunRc7ShoreArrivalAndJetpackChecks();
+        RunPluginHub531Checks();
+    }
+
+    static void RunPluginHub531Checks()
+    {
+        Console.WriteLine("--- PluginHub #531 re-review: handshake, exec verbs, confirmed servers, storage recovery ---");
+        const byte helloKind = 10, tokenKind = 15;
+        const ulong player = 76561198000000001UL;
+        Net.ResetAuth();
+        try
+        {
+            byte[] nonce = Net.ClientNonce();
+            var hello = new NetHello { Plugin = "Tidewright", Version = "1", Build = "b", Mats = 3, MatHash = "abc" };
+            var read = NetHello.Read(hello.Bytes(helloKind, nonce));
+            Check(read != null && read.MatHash == "abc" && read.Nonce != null && read.Nonce.SequenceEqual(nonce)
+                && NetHello.Read(hello.Bytes(helloKind)).Nonce == null, "#531 hello carries the client nonce; a hello without one reads as none");
+
+            byte[] token = Net.IssueClientToken(player, read.Nonce);
+            Check(token != null && token.Length == Net.TokenLength && !token.SequenceEqual(nonce)
+                && Net.IssueClientToken(player, null) == null && Net.IssueClientToken(player, new byte[5]) == null,
+                "#531 server issues a token only for a 16-byte nonce");
+
+            var wrong = (byte[])nonce.Clone(); wrong[15] ^= 1;
+            var bare = new byte[1 + Net.TokenLength]; bare[0] = tokenKind;
+            Check(!Net.AcceptToken(Net.TokenMessage(tokenKind, wrong, token)) && !Net.AcceptToken(bare) && !Net.AcceptToken(null)
+                && Net.GetMyToken() == null && !Net.ServerConfirmed, "#531 spoofed or nonce-less TOKEN is rejected and confirms nothing");
+            Check(Net.AcceptToken(Net.TokenMessage(tokenKind, nonce, token)) && Net.ServerConfirmed && Net.GetMyToken().SequenceEqual(token),
+                "#531 TOKEN echoing the client nonce is accepted");
+            Check(!Net.AcceptToken(Net.TokenMessage(tokenKind, wrong, new byte[Net.TokenLength])) && Net.GetMyToken().SequenceEqual(token),
+                "#531 a later spoofed TOKEN does not replace the session token");
+
+            Check(Net.IssueClientToken(player, (byte[])nonce.Clone()).SequenceEqual(token) && !Net.IssueClientToken(player, wrong).SequenceEqual(token),
+                "#531 both channels share one token; a rejoin gets a new one");
+            Net.RemoveClientToken(player);
+            Check(Net.GetClientToken(player) == null && Net.GetTokenizedClients().Count == 0, "#531 a departed player's token is dropped");
+            Net.ResetAuth();
+            Check(!Net.ServerConfirmed && !Net.ClientNonce().SequenceEqual(nonce) && !Net.AcceptToken(Net.TokenMessage(tokenKind, nonce, token)),
+                "#531 a new session has a new nonce and refuses the old one's token");
+        }
+        finally { Net.ResetAuth(); }
+
+        bool allowed = true, refused = true;
+        foreach (string c in new[] { "/hydro fill", "/hydro pour 5", "/hydro sea 10", "/HYDRO Spring 2", "/hydro stop", "/hydro fillall", "/hydro fill-all", "/hydro region here", "/hydro auto off" })
+            allowed &= HopelessHydro.HydroNet.ExecAllowed(c);
+        foreach (string c in new[] { "/hydro dump", "/hydro exec", "/hydro map", "/hydro", "/hydro region", "/hydro auto", "fill", "/hydrofill", "/water fill", "", null })
+            refused &= !HopelessHydro.HydroNet.ExecAllowed(c);
+        Check(allowed, "#531 EXEC accepts every world-changing /hydro command");
+        Check(refused, "#531 EXEC refuses read-only, unknown and foreign commands");
+
+        string tmp = Path.Combine(Path.GetTempPath(), "Tidewright-531-" + Guid.NewGuid().ToString("N"));
+        string savedOverride = TidewrightConfig.ConfigPathOverride;
+        try
+        {
+            TidewrightConfig.ConfigPathOverride = Path.Combine(tmp, "config.xml");
+            TidewrightConfig.ResetDefaults();
+            const ulong mod = WaterModSuppressor.WaterModPublishedId, server = 90071992547409920UL;
+            Check(WaterModSuppressor.ShouldSuppressMod(true, false, mod, null, true, 0)
+                && !WaterModSuppressor.ShouldSuppressMod(true, false, mod, null, false, server)
+                && !WaterModSuppressor.ShouldSuppressMod(true, false, mod, null, false, 0), "#531 Water Mod scripts: skipped in SP/host, kept on an unconfirmed server");
+
+            WaterModSuppressor.NoteLoad(false, server);
+            string first = WaterModSuppressor.OnServerConfirmed(server);
+            TidewrightConfig.Load();
+            Check(first != null && first.Contains("reconnect once") && TidewrightConfig.IsConfirmedServer(server)
+                && WaterModSuppressor.ShouldSuppressMod(true, false, mod, null, false, server)
+                && !WaterModSuppressor.ShouldSuppressMod(true, false, mod, null, false, server + 1)
+                && !WaterModSuppressor.ShouldSuppressMod(false, false, mod, null, false, server),
+                "#531 first join remembers the server on disk, asks for one reconnect and suppresses only there");
+
+            WaterModSuppressor.NoteLoad(true, server);
+            Check(WaterModSuppressor.OnServerConfirmed(server) == null && WaterModSuppressor.OnServerUnconfirmed(server + 1) == null
+                && WaterModSuppressor.OnServerUnconfirmed(server) != null, "#531 only a server whose scripts were skipped is healed");
+            TidewrightConfig.Load();
+            Check(!TidewrightConfig.IsConfirmedServer(server) && !WaterModSuppressor.ShouldSuppressMod(true, false, mod, null, false, server),
+                "#531 a server that stops confirming is forgotten on disk and keeps Water Mod");
+
+            for (ulong id = 1; id <= 33; id++) TidewrightConfig.RememberConfirmedServer(id);
+            TidewrightConfig.RememberConfirmedServer(2);
+            TidewrightConfig.RememberConfirmedServer(34);
+            TidewrightConfig.RememberConfirmedServer(0);
+            TidewrightConfig.Load();
+            int kept = 0; for (ulong id = 0; id <= 40; id++) if (TidewrightConfig.IsConfirmedServer(id)) kept++;
+            Check(kept == TidewrightConfig.MaxConfirmedServers && !TidewrightConfig.IsConfirmedServer(1) && TidewrightConfig.IsConfirmedServer(2)
+                && !TidewrightConfig.IsConfirmedServer(3) && TidewrightConfig.IsConfirmedServer(34), "#531 confirmed servers are capped at 32, least recently joined dropped");
+
+            string world = Path.Combine(tmp, "world"), name = HopelessHydro.PersistPath.FileName;
+            Check(HopelessHydro.PersistPath.ToRead(world, world, tmp) == null && HopelessHydro.PersistPath.InWorld(world) != null && !Directory.Exists(world),
+                "#531 looking for saved water creates no folders");
+            string older = Path.Combine(world, "Storage", "Hopeless Water_abc", name), newer = Path.Combine(world, "Storage", "Tidewright-x1y2", name);
+            foreach (string f in new[] { older, newer }) { Directory.CreateDirectory(Path.GetDirectoryName(f)); File.WriteAllText(f, "x"); }
+            File.SetLastWriteTimeUtc(older, new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc));
+            File.SetLastWriteTimeUtc(newer, new DateTime(2026, 12, 2, 0, 0, 0, DateTimeKind.Utc));
+            Check(HopelessHydro.PersistPath.ToRead(world, null, tmp) == newer && StorageRecovery.FindNewest(name, null, world) == newer
+                && StorageRecovery.FindNewest("absent.txt", world) == null, "#531 recovery takes the newest file from any earlier assembly's storage folder");
+        }
+        finally
+        {
+            WaterModSuppressor.SessionEnding();
+            TidewrightConfig.ConfigPathOverride = savedOverride;
+            TidewrightConfig.ResetDefaults();
+            try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch (IOException) { }
+        }
     }
 
     static float UnHalf(ushort h)

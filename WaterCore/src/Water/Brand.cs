@@ -7,9 +7,9 @@ namespace HopelessWater
     internal static class Brand
     {
         /// <summary>Plain-text identity and attribution string.</summary>
-        internal const string Text = "Tidewright â€” Developed by Revale & ToothlessOneX";
+        internal const string Text = "Tidewright - Developed by Revale & ToothlessOneX";
 
-        /// <summary>"HopelessWater" â€” internal prefix for world saves, materials, and runtime model names.</summary>
+        /// <summary>"HopelessWater" - internal prefix for world saves, materials, and runtime model names.</summary>
         internal const string Prefix = "HopelessWater";
         internal const string ChatName = "Tidewright";
         internal const string ProductVersion = "0.2.28";
@@ -17,7 +17,7 @@ namespace HopelessWater
         /// <summary>"/water".</summary>
         internal const string Command = "/water";
 
-        /// <summary>"HopelessWater/" â€” every runtime model this plugin adds starts with this.</summary>
+        /// <summary>"HopelessWater/" - every runtime model this plugin adds starts with this.</summary>
         internal const string ModelPrefix = Prefix + "/";
 
         /// <summary>The water's material: a mesh material (GLASS technique) and a transparent material of the same name.</summary>

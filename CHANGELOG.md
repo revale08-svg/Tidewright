@@ -31,6 +31,20 @@
 
 All notable features, improvements, and bug fixes for this plugin are recorded here in reverse-chronological order.
 
+## [Unreleased] — 2026-12-27
+
+### Security
+- **Spoofed server messages:** a client now accepts a session token only if it repeats the random nonce sent in its hello, which reaches the server alone. The server's version message is authenticated too, and a player's token is dropped when they leave.
+
+### Fixed
+- **World data after a plugin update:** ocean levels, river water, and suppressed underwater blocks are now found again after Pulsar rebuilds the plugin under a new assembly name.
+- **`/hydro` in multiplayer:** `pour`, `spring`, `stop`, `sea`, `fillall`, `region`, and `auto` now reach every player, and admins receive the server's replies to `/water` and `/hydro` commands.
+- **Water Mod (`2200451495`) in multiplayer:** its scripts are skipped only on servers that have confirmed Tidewright, remembered per server and forgotten if the server stops confirming. Servers without Tidewright keep Water Mod untouched.
+- **Swimming and breath** stay off on multiplayer clients until the server confirms Tidewright.
+- **Performance:** the suppressed-block list is written once per grid update instead of once per block.
+- Joining a server no longer creates world-storage folders in the local `Saves` folder.
+- The release packaging script uses `PluginHub\Tidewright.xml`.
+
 ## [0.2.28] — 2026-12-26
 
 ### Added & Improved (Synced from Discoverse v0.2.28 rc2–rc7 + Independent Review)

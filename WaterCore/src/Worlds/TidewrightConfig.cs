@@ -13,6 +13,38 @@ namespace HopelessWorlds
     {
         // --- Compatibility & Water Mod suppressor ---
         internal static bool SuppressWaterModScripts = true;
+        /// <summary>Servers that passed the nonce handshake, oldest first (a player's own list; WaterModSuppressor).</summary>
+        internal const int MaxConfirmedServers = 32;
+        static readonly List<ulong> _confirmedServers = new List<ulong>();
+
+        internal static bool IsConfirmedServer(ulong serverId)
+        {
+            if (serverId == 0) return false;
+            lock (_confirmedServers) return _confirmedServers.Contains(serverId);
+        }
+
+        internal static void RememberConfirmedServer(ulong serverId)
+        {
+            lock (_confirmedServers) { if (!AddConfirmed(serverId)) return; }
+            Save();
+        }
+
+        internal static void ForgetConfirmedServer(ulong serverId)
+        {
+            lock (_confirmedServers) { if (!_confirmedServers.Remove(serverId)) return; }
+            Save();
+        }
+
+        /// <summary>To the newest place; the oldest falls off past the cap. False when nothing changed. Under the list's lock.</summary>
+        static bool AddConfirmed(ulong serverId)
+        {
+            int n = _confirmedServers.Count;
+            if (serverId == 0 || (n > 0 && _confirmedServers[n - 1] == serverId)) return false;
+            _confirmedServers.Remove(serverId);
+            _confirmedServers.Add(serverId);
+            if (_confirmedServers.Count > MaxConfirmedServers) _confirmedServers.RemoveAt(0);
+            return true;
+        }
 
         // --- Gameplay & Server-Authoritative Rules (synced to MP clients via WaterNet) ---
         internal static bool GasTankBallast = true;
@@ -135,6 +167,7 @@ namespace HopelessWorlds
         internal static void ResetDefaults()
         {
             SuppressWaterModScripts = true;
+            lock (_confirmedServers) _confirmedServers.Clear();
             GasTankBallast = true;
             DisableBlocksUnderwater = true;
             DisableWeaponsUnderwater = true;
@@ -176,6 +209,12 @@ namespace HopelessWorlds
                 doc.Load(path);
 
                 SuppressWaterModScripts = ReadBool(doc, "//SuppressWaterModScripts", SuppressWaterModScripts);
+                lock (_confirmedServers)
+                    foreach (XmlNode node in doc.SelectNodes("//ConfirmedTidewrightServers/Server"))
+                    {
+                        ulong id;
+                        if (ulong.TryParse(node.InnerText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out id)) AddConfirmed(id);
+                    }
                 GasTankBallast = ReadBool(doc, "//GasTankBallast", GasTankBallast);
                 DisableBlocksUnderwater = ReadBool(doc, "//DisableBlocksUnderwater", DisableBlocksUnderwater);
                 DisableWeaponsUnderwater = ReadBool(doc, "//DisableWeaponsUnderwater", DisableWeaponsUnderwater);
@@ -230,6 +269,15 @@ namespace HopelessWorlds
                     ? _localGameplay : CaptureGameplay();
 
                 WriteBool(doc, root, "SuppressWaterModScripts", SuppressWaterModScripts);
+                XmlElement servers = doc.CreateElement("ConfirmedTidewrightServers");
+                root.AppendChild(servers);
+                lock (_confirmedServers)
+                    foreach (ulong id in _confirmedServers)
+                    {
+                        XmlElement el = doc.CreateElement("Server");
+                        el.InnerText = id.ToString(CultureInfo.InvariantCulture);
+                        servers.AppendChild(el);
+                    }
                 WriteBool(doc, root, "GasTankBallast", g.GasTankBallast);
                 WriteBool(doc, root, "DisableBlocksUnderwater", g.DisableBlocksUnderwater);
                 WriteBool(doc, root, "DisableWeaponsUnderwater", g.DisableWeaponsUnderwater);

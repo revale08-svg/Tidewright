@@ -161,7 +161,7 @@ namespace HopelessWorlds
             {
                 try
                 {
-                    lines = RecoverPreviousStorage(worldFolder);
+                    lines = StorageRecovery.ReadLinesInSession(_storeName);
                     if (lines != null) WLog.Line(_what + " frozen grids: recovered earlier source-build storage in this world");
                 }
                 catch (Exception ex) { WLog.Line(_what + " frozen grids: source-build recovery failed -- " + ex); }
@@ -200,23 +200,6 @@ namespace HopelessWorlds
                 else if (long.TryParse(line, out id)) _ours.Add(id);
             }
             WLog.Line(_what + " frozen grids: " + _ours.Count + " held static, " + _released.Count + " released");
-        }
-
-        string[] RecoverPreviousStorage(string worldFolder)
-        {
-            if (string.IsNullOrEmpty(worldFolder)) return null;
-            string storage = Path.Combine(worldFolder, "Storage");
-            if (!Directory.Exists(storage)) return null;
-            string newest = null;
-            DateTime newestTime = DateTime.MinValue;
-            foreach (string dir in Directory.GetDirectories(storage))
-            {
-                string candidate = Path.Combine(dir, _storeName);
-                if (!File.Exists(candidate)) continue;
-                DateTime modified = File.GetLastWriteTimeUtc(candidate);
-                if (modified > newestTime) { newest = candidate; newestTime = modified; }
-            }
-            return newest == null ? null : File.ReadAllLines(newest);
         }
 
         void Save()

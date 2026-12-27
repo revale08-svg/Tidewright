@@ -50,14 +50,11 @@ namespace HopelessWater
             catch (Exception ex) { Log.Line("ocean settings: world-storage read failed -- " + ex); }
             if (lines == null)
             {
-                // Pulsar recompiles source plugins into assemblies with changing identities. SE's
-                // world-storage directory includes that identity, so a new build cannot see a file
-                // written by the previous build through the API. Recover only this exact file from
-                // this world's own older Hopeless Water storage directories.
+                // Pulsar recompiles source plugins into assemblies with changing names, and SE's world-storage folder is named
+                // after the assembly, so a new build cannot see the previous build's file through the API.
                 try
                 {
-                    var s = MySession.Static;
-                    lines = RecoverPreviousStorage(s == null ? null : s.CurrentPath);
+                    lines = HopelessWorlds.StorageRecovery.ReadLinesInSession(StoreName);
                     if (lines != null) Log.Line("ocean settings: recovered earlier source-build storage in this world");
                 }
                 catch (Exception ex) { Log.Line("ocean settings: source-build recovery failed -- " + ex); }
@@ -82,23 +79,6 @@ namespace HopelessWater
                 try { if (!utilities.FileExistsInWorldStorage(StoreName, typeof(OceanConfig))) Save(); }
                 catch (Exception ex) { Log.Line("ocean settings: legacy import could not be saved -- " + ex); }
             }
-        }
-
-        internal static string[] RecoverPreviousStorage(string worldPath)
-        {
-            if (string.IsNullOrEmpty(worldPath)) return null;
-            string storage = Path.Combine(worldPath, "Storage");
-            if (!Directory.Exists(storage)) return null;
-            string newest = null;
-            DateTime newestTime = DateTime.MinValue;
-            foreach (string dir in Directory.GetDirectories(storage, "Hopeless Water_*"))
-            {
-                string candidate = Path.Combine(dir, StoreName);
-                if (!File.Exists(candidate)) continue;
-                DateTime modified = File.GetLastWriteTimeUtc(candidate);
-                if (modified > newestTime) { newest = candidate; newestTime = modified; }
-            }
-            return newest == null ? null : File.ReadAllLines(newest);
         }
 
         internal static void Parse(IEnumerable<string> lines)
@@ -202,7 +182,7 @@ namespace HopelessWater
                 string how = fromHeight.Contains(planet.Generator.Id.SubtypeName) ? "heightmap sea" : "Water Mod radius";
                 Log.Line("ocean settings: " + planet.StorageName + " (" + planet.Generator.Id.SubtypeName + ") sea at its " + how + " " + ratio.ToString("0.00000", CultureInfo.InvariantCulture));
             }
-            if (added > 0)
+            if (added > 0 && !HopelessWorlds.Net.Client)                 // a player's machine must not write a save folder for the server's world
             {
                 try { Save(); }
                 catch (Exception ex) { Log.Line("ocean settings: workshop radii could not be saved -- " + ex.Message); }

@@ -1,16 +1,16 @@
 // Toggleable suppressor for Jakaria Water Mod (workshop 2200451495) C# scripts.
-// Data/WaterConfig.xml and planet SBC stay loaded; OceanConfig.AdoptWorkshopRadii() still reads radii.
+// Data/WaterConfig.xml, fish, models and planet SBC stay loaded; OceanConfig.AdoptWorkshopRadii() still reads radii.
 //
-// Viktor #531 Non-blocking Note: On multiplayer clients, we DON'T suppress Water Mod scripts at load time
-// because LoadScripts runs BEFORE the network Hello/token exchange. If the server doesn't have Tidewright,
-// the client needs Water Mod to work. If the server DOES have Tidewright, the server's authoritative water
-// state takes precedence regardless of local Water Mod scripts. Net.ServerConfirmed gates client sim.
+// Viktor #531: scripts load (MyScriptManager.LoadScripts) before a player's plugin can ask the server anything, so on a multiplayer
+// client the decision comes from memory: scripts are skipped only for a server that has already confirmed Tidewright
+// (TidewrightConfig.IsConfirmedServer). The first join keeps them and remembers the server; a remembered server that no longer
+// answers is forgotten again. Single player, a listen host and a dedicated server run Tidewright themselves and always skip.
 using System;
 using System.IO;
 using System.Reflection;
-using System.Xml;
 using HarmonyLib;
-using Sandbox.ModAPI;
+using Sandbox.Engine.Multiplayer;
+using Sandbox.Game.Multiplayer;
 using VRage.Game;
 
 namespace HopelessWorlds
@@ -32,44 +32,59 @@ namespace HopelessWorlds
             set { TidewrightConfig.ConfigPathOverride = value; }
         }
         static Harmony _harmony;
-        static bool _loggedSkip;
-        static bool _loggedMpDefer;
+        static ulong _scriptsLoadedOn, _scriptsSkippedOn;               // the server this load was for (0: none, or we are the server)
 
-        /// <summary>Check if we should suppress Water Mod scripts. Returns false for MP clients because
-        /// LoadScripts runs before Hello exchange and we don't know if the server has Tidewright yet.</summary>
+        static bool IsWaterMod(ulong publishedFileId, string modId)
+        {
+            return publishedFileId == WaterModPublishedId || string.Equals(modId, WaterModFile, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>The server we are on. MyAPIGateway.Multiplayer is still null while scripts load; MyMultiplayer.Static is not.</summary>
+        internal static ulong CurrentServerId()
+        {
+            var mp = MyMultiplayer.Static;
+            return mp != null ? mp.ServerId : 0UL;
+        }
+
         internal static bool ShouldSuppressMod(bool enabled, bool isBaseGame, ulong publishedFileId, string modId)
         {
-            if (!enabled || isBaseGame) return false;
-            // Viktor #531: On multiplayer client, DON'T suppress at load time — LoadScripts runs before Hello.
-            // If server has Tidewright, Net.ServerConfirmed gates the client sim anyway.
-            // If server lacks Tidewright, Water Mod scripts must remain active.
-            if (IsMultiplayerClient())
-            {
-                if (!_loggedMpDefer)
-                {
-                    _loggedMpDefer = true;
-                    WLog.Line("watermod: multiplayer client detected — NOT suppressing Water Mod scripts at load time (server confirmation pending)");
-                }
-                return false;
-            }
-            if (publishedFileId == WaterModPublishedId) return true;
-            return !string.IsNullOrEmpty(modId)
-                && string.Equals(modId, WaterModFile, StringComparison.OrdinalIgnoreCase);
+            return ShouldSuppressMod(enabled, isBaseGame, publishedFileId, modId, Sync.IsServer, CurrentServerId());
         }
 
-        /// <summary>Check if we're a multiplayer client (not host/server). Called at load time before Hello.</summary>
-        static bool IsMultiplayerClient()
+        internal static bool ShouldSuppressMod(bool enabled, bool isBaseGame, ulong publishedFileId, string modId, bool isServer, ulong serverId)
         {
-            try
-            {
-                var mp = MyAPIGateway.Multiplayer;
-                if (mp == null) return false;  // SP or not ready
-                if (!mp.MultiplayerActive) return false;  // SP
-                if (mp.IsServer) return false;  // We're the server/host
-                return true;  // We're a client
-            }
-            catch (Exception) { return false; }
+            if (!enabled || isBaseGame || !IsWaterMod(publishedFileId, modId)) return false;
+            return isServer || TidewrightConfig.IsConfirmedServer(serverId);
         }
+
+        /// <summary>What was decided for Water Mod's scripts while joining this server.</summary>
+        internal static void NoteLoad(bool skipped, ulong serverId)
+        {
+            _scriptsLoadedOn = skipped ? 0 : serverId;
+            _scriptsSkippedOn = skipped ? serverId : 0;
+        }
+
+        /// <summary>A player: the server passed the nonce handshake. Remember it; returns a chat line when Water Mod's scripts also run.</summary>
+        internal static string OnServerConfirmed(ulong serverId)
+        {
+            if (serverId == 0) return null;
+            TidewrightConfig.RememberConfirmedServer(serverId);
+            if (_scriptsLoadedOn != serverId) return null;
+            _scriptsLoadedOn = 0;
+            return "Tidewright server confirmed (with Water Mod assets): reconnect once to suppress duplicate Water Mod scripts while keeping its assets.";
+        }
+
+        /// <summary>A player: the server has not answered. If Water Mod's scripts were skipped for it, forget it; returns the chat line.</summary>
+        internal static string OnServerUnconfirmed(ulong serverId)
+        {
+            if (serverId == 0 || _scriptsSkippedOn != serverId) return null;
+            _scriptsSkippedOn = 0;
+            TidewrightConfig.ForgetConfirmedServer(serverId);
+            WLog.Line("watermod: server " + serverId + " did not confirm Tidewright -- forgotten; its Water Mod scripts load on the next join");
+            return "This server no longer confirms Tidewright: reconnect once to load its Water Mod scripts again.";
+        }
+
+        internal static void SessionEnding() { _scriptsLoadedOn = 0; _scriptsSkippedOn = 0; }
 
         internal static string ConfigPath() { return TidewrightConfig.ConfigPath(); }
 
@@ -81,7 +96,6 @@ namespace HopelessWorlds
         {
             Load();
             if (!File.Exists(ConfigPath())) Save();
-            _loggedMpDefer = false;
             Install();
         }
 
@@ -93,8 +107,7 @@ namespace HopelessWorlds
             }
             catch (Exception) { }
             _harmony = null;
-            _loggedSkip = false;
-            _loggedMpDefer = false;
+            SessionEnding();
         }
 
         static void Install()
@@ -127,7 +140,7 @@ namespace HopelessWorlds
                 }
                 if (_harmony == null) _harmony = new Harmony(HarmonyId);
                 _harmony.Patch(target, new HarmonyMethod(typeof(WaterModSuppressor), "LoadScriptsPrefix"));
-                WLog.Line("watermod: script suppressor armed (2200451495=" + (SuppressWaterModScripts ? "suppressed" : "allowed") + "; MP client defers to server confirmation)");
+                WLog.Line("watermod: script suppressor armed (2200451495=" + (SuppressWaterModScripts ? "suppressed" : "allowed") + "; on a multiplayer client only for servers that confirmed Tidewright)");
             }
             catch (Exception ex)
             {
@@ -139,18 +152,18 @@ namespace HopelessWorlds
         {
             try
             {
-                if (mod == null) return true;
+                if (mod == null || mod.IsBaseGame || !SuppressWaterModScripts) return true;
                 ulong published = 0;
                 try { published = mod.ModItem.PublishedFileId; }
                 catch (Exception) { published = 0; }
-                if (!ShouldSuppressMod(SuppressWaterModScripts, mod.IsBaseGame, published, mod.ModId))
-                    return true;
-                if (!_loggedSkip)
-                {
-                    _loggedSkip = true;
-                    WLog.Line("watermod: skipped Jakaria Water Mod C# scripts (2200451495); Data/WaterConfig.xml kept");
-                }
-                return false;
+                if (!IsWaterMod(published, mod.ModId)) return true;
+                bool server = Sync.IsServer;
+                ulong serverId = server ? 0 : CurrentServerId();
+                bool skip = ShouldSuppressMod(true, false, published, mod.ModId, server, serverId);
+                NoteLoad(skip, serverId);
+                WLog.Line(skip ? "watermod: skipped Jakaria Water Mod C# scripts (2200451495); Data/WaterConfig.xml kept"
+                    : "watermod: Water Mod C# scripts load normally -- server " + serverId + " has not confirmed Tidewright");
+                return !skip;
             }
             catch (Exception)
             {

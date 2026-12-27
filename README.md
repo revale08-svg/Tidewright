@@ -7,7 +7,7 @@
 
 Tidewright **v0.2.28** is a standalone **Space Engineers 1** water plugin for **Pulsar** (client) and **Torch** (dedicated server). It brings GPU-accelerated planetary oceans, multi-elevation lakes, and flowing rivers into Space Engineers with physical hull buoyancy, vanilla submarines, survival gameplay rules, volumetric HDR underwater rendering, and full **`WaterModAPI` v22 (channel `50271`)** drop-in compatibility for third-party Workshop mods.
 
-> **Workshop Water Mod (`2200451495`) planet packs:** Tidewright includes a toggleable script suppressor (on by default) that keeps `Data/WaterConfig.xml`, planet definitions, and mod assets mounted while skipping `2200451495`'s C# scripts to avoid double-water conflicts. On multiplayer clients, suppression is deferred until server confirmation to ensure Water Mod works correctly when joining non-Tidewright servers.
+> **Workshop Water Mod (`2200451495`) planet packs:** Tidewright includes a toggleable script suppressor (on by default) that keeps `Data/WaterConfig.xml`, planet definitions, and mod assets mounted while skipping `2200451495`'s C# scripts to avoid double-water conflicts. When you join a multiplayer server, the scripts are skipped only if that server has already confirmed that it runs Tidewright; see [Multiplayer](#multiplayer--jakaria-water-mod-compatibility).
 
 ---
 
@@ -47,8 +47,9 @@ Tidewright automatically detects and composes with the rest of the **Rev** plugi
 
 ## Local Files & Storage
 
-- **Settings & logs:** `<UserDataPath>\Tidewright\config.xml` (respects `-appdata` launch flag). Torch server: `<InstancePath>\Tidewright_Config.xml`.
-- **Per-world state:** Uses `MyAPIGateway.Utilities` world storage for ocean levels, lakes, and gameplay config.
+- **Settings:** `<UserDataPath>\Tidewright\config.xml` (respects `-appdata` launch flag). Torch server: `<InstancePath>\Tidewright_Config.xml`.
+- **Logs:** `<UserDataPath>\HopelessWater\HopelessWater.log` and `<UserDataPath>\HopelessHydro\HopelessHydro.log`.
+- **Per-world state:** Uses `MyAPIGateway.Utilities` world storage for ocean levels, lakes, rivers, and suppressed underwater blocks. SE names that folder after the plugin's assembly, which changes with each Pulsar source build, so Tidewright also reads the newest matching file from any folder under the world's `Storage`.
 - **Coast-field cache:** `<UserDataPath>\HopelessWater\coast_cache\` — 4 MiB half-float coast textures with validity checks.
 
 ---
@@ -56,7 +57,19 @@ Tidewright automatically detects and composes with the rest of the **Rev** plugi
 ## Multiplayer & Jakaria Water Mod Compatibility
 
 - **EarthLike auto-ocean:** EarthLike planets automatically get a default ocean level + hydrostatic crush / block rules from the manifest.
-- **Multiplayer Water Mod servers:** On multiplayer clients, the Water Mod script suppressor is **deferred** until the client confirms the server also runs Tidewright (via authenticated session token). Joining a pure Water Mod server without Tidewright will keep Water Mod active and functional.
+- **Water Mod scripts are decided per server.** Mod scripts load before the client can ask the server whether it runs Tidewright, so the client uses what it learned on earlier joins:
+
+  | Situation | Water Mod scripts | Water Mod assets |
+  |---|---|---|
+  | Single player, listen host, or Torch server with Tidewright | Skipped | Kept |
+  | Joining a server that has not confirmed Tidewright | Run normally | Kept |
+  | Joining a server that confirmed Tidewright before | Skipped | Kept |
+
+  - **First join:** when the server confirms Tidewright, the client saves its Steam server ID in `Tidewright\config.xml` (`ConfirmedTidewrightServers`, newest 32). If Water Mod scripts are already running, a chat line asks you to reconnect once.
+  - **Self-healing:** if the scripts were skipped but the server has not confirmed Tidewright after about 15 seconds, for example because it was uninstalled, the client forgets the server and a chat line asks you to reconnect.
+  - A server whose Steam ID changes is treated as a new server.
+- **Servers without Tidewright:** Tidewright's swimming, breath, buoyancy, and gameplay rules stay off on the client, so Water Mod or the unmodified game stays in control.
+- **Server confirmation:** the client's hello goes only to the server and carries a random 128-bit nonce. The client accepts a session token only if the reply repeats that nonce, so another player cannot pose as the server.
 - **Multiplayer Tidewright servers:** Server gameplay state (ocean levels, gameplay rules) syncs automatically to connected clients via authenticated per-client unicast.
 
 ---
@@ -78,7 +91,8 @@ This section summarizes the codebase layout and runtime boundaries for human cod
   - **Zero `Process.Start` or shell execution.**
   - **Zero obfuscation:** All strings, shaders, and attribution are plain readable source.
   - **Local disk access:**
-    - Pulsar settings & logs: `<UserDataPath>\Tidewright\config.xml` (Torch server: `<InstancePath>\Tidewright_Config.xml`).
+    - Pulsar settings: `<UserDataPath>\Tidewright\config.xml` (Torch server: `<InstancePath>\Tidewright_Config.xml`). Compiled underwater shaders: `<UserDataPath>\Tidewright\ShaderCache\`.
+    - Logs and patched shader files: `<UserDataPath>\HopelessWater\` and `<UserDataPath>\HopelessHydro\`.
     - Coast-field cache: `<UserDataPath>\HopelessWater\coast_cache\`. `CoastField.cs` stores a 4 MiB, 2048 × 1024 half-float coast texture with a versioned 44-byte header, terrain fingerprint, sea level, and payload checksum. Invalid entries are rebuilt; successful writes use a temporary `.part` file and prune old entries above 24. The `HopelessWater` directory is the preserved internal cache prefix, not a dependency on another plugin.
   - **Background workers:** `WaterSurfaceMap.cs` and `ManifestTileWorker` run off Thread 1, drop stale jobs on session clear, and shut down cleanly on plugin disposal.
   - **Use of `unsafe`:** Strictly confined to 3 files:

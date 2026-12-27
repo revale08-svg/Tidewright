@@ -605,6 +605,7 @@ namespace HopelessWater
                 return;
             }
 
+            bool dirty = false;
             for (int i = 0; i < cache.WatchedBlocks.Count; i++)
             {
                 WatchedBlock wb = cache.WatchedBlocks[i];
@@ -636,7 +637,7 @@ namespace HopelessWater
                         {
                             wb.SavedEnabled = true;
                             _persistedSuppressed[wb.Functional.EntityId] = true;
-                            SaveSubmergedBlocks();
+                            dirty = true;
                         }
                         wb.Functional.Enabled = false;
                     }
@@ -646,12 +647,12 @@ namespace HopelessWater
                 {
                     wb.Functional.Enabled = wb.SavedEnabled.Value;
                     wb.SavedEnabled = null;
-                    if (_persistedSuppressed.Remove(wb.Functional.EntityId))
-                        SaveSubmergedBlocks();
+                    if (_persistedSuppressed.Remove(wb.Functional.EntityId)) dirty = true;
                 }
                 wb.WasUnderwater = under;
                 cache.WatchedBlocks[i] = wb;
             }
+            if (dirty) SaveSubmergedBlocks();
         }
 
         static void RestoreGrid(GridCache cache)
@@ -982,9 +983,18 @@ namespace HopelessWater
             try
             {
                 var u = MyAPIGateway.Utilities;
-                if (u == null || !u.FileExistsInWorldStorage(SubmergedStoreName, typeof(WaterBlockGameplay))) return;
-                using (var r = u.ReadFileInWorldStorage(SubmergedStoreName, typeof(WaterBlockGameplay)))
-                    DeserializeSuppressedBlocks(r.ReadToEnd(), _persistedSuppressed);
+                if (u == null) return;
+                if (u.FileExistsInWorldStorage(SubmergedStoreName, typeof(WaterBlockGameplay)))
+                {
+                    using (var r = u.ReadFileInWorldStorage(SubmergedStoreName, typeof(WaterBlockGameplay)))
+                        DeserializeSuppressedBlocks(r.ReadToEnd(), _persistedSuppressed);
+                    return;
+                }
+                string previous = StorageRecovery.FindInSession(SubmergedStoreName);     // an earlier build's (Pulsar renames the assembly)
+                if (previous == null) return;
+                DeserializeSuppressedBlocks(System.IO.File.ReadAllText(previous), _persistedSuppressed);
+                Log.Line("water blocks: recovered " + _persistedSuppressed.Count + " suppressed block(s) from earlier source-build storage");
+                if (IsServer && _persistedSuppressed.Count > 0) SaveSubmergedBlocks();
             }
             catch (Exception ex) { Log.Line("water blocks: load suppressed store failed -- " + ex.Message); }
         }

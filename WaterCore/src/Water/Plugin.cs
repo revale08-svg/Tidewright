@@ -390,6 +390,7 @@ namespace HopelessWater
         static void OnUnloading()
         {
             _gameplayInit = false;
+            HopelessWorlds.Net.EndSession(); HopelessWorlds.WaterModSuppressor.SessionEnding();
             try
             {
                 if (!HopelessWorlds.Net.Dedicated) { AudioStop(); EndHudSession(); }
@@ -410,7 +411,7 @@ namespace HopelessWater
             try { SheetLakes.SessionEnding(); } catch (Exception ex) { Log.Line("manifest tile shutdown: " + ex); }
             try { GridBuoyancy.OnNearNonGridEntity = null; GridBuoyancy.SessionEnding(); WaterBlockGameplay.Dispose(); EntityWaterPhysics.Dispose(); } catch { }
             try { FftSeaDrive.EndSession(); BedReadDrive.Stop(); GpuSurfDrive.Reset(); GpuWakeDepth.Reset(); GpuWater.SessionEnding(); } catch { }
-            try { MySession.OnUnloading -= OnUnloading; } catch { }
+            try { MySession.OnUnloading -= OnUnloading; HopelessWorlds.Net.EndSession(); } catch { }
             try { if (_chatHooked && MyAPIGateway.Utilities != null) MyAPIGateway.Utilities.MessageEntered -= OnMessage; } catch { }
             try { if (_harmony != null) _harmony.UnpatchAll("hopeless.water"); } catch { }
             Log.Close();

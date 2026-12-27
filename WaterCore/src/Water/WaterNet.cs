@@ -12,14 +12,14 @@
 //   5 CONFIG  the world's ocean levels and the automatic ice lakes setting (OceanConfig, kept in the server's world storage), on hello
 //             and when they change.
 //  10 HELLO   a player's plugin to the server when its world has loaded: send me the clock and the holes. 2026-10-31 (must-ship 1): with
-//             its version, build and voxel material table (worlds/NetHello); the server logs it and answers with
+//             its version, build and voxel material table (worlds/NetHello), and a random nonce; the server logs it and answers with
+//  15 TOKEN   2026-12-27 (Viktor #531): the player's nonce and his 128-bit session token (worlds/Net). Only the server saw the nonce, so
+//             a player takes no token from anyone else. Every other message from the server starts with the token.
 //  11 VERSION the server's own. Either side that finds a difference says so (chat on the player's side, WARNING in both logs).
 //  12 REQUEST 2026-10-31 (must-ship 5): a player's world-changing /water command (worlds/NetRelay), with where he stands.
 //  13 REPLY   the server's answer to that player (the new state follows as LAKES / CONFIG to everyone).
-//  15 TOKEN   2026-12-24 (Viktor #531): 128-bit CSPRNG session token sent server->client on Hello; all subsequent server->client messages
-//             are unicast with token prefix for authentication against SE relay spoofing.
-// Channel 0x4857 ("HW"). Every message's first byte is its kind. The server ignores players' messages except HELLO; a player ignores
-// HELLO. A player's plugin that receives nothing keeps working as before (its own clock, no holes).
+// Channel 0x4857 ("HW"). The first byte of a message (after the token) is its kind. The server ignores players' messages except HELLO,
+// REQUEST and the gameplay settings. A player's plugin that receives nothing keeps working as before (its own clock, no holes).
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -33,7 +33,8 @@ namespace HopelessWater
     {
         internal const ushort Channel = 0x4857;
         internal const byte Clock = 1, Holes = 2, Break = 3, LakeList = 4, Config = 5, GameplayConfig = 6, Hello = 10, Version = 11, Request = 12, Reply = 13, GameplayUpdate = 14, Token = 15;
-        static object _session; static bool _helloSent; static double _nextClock, _nextHoles; static int _holesSent = -1, _lakesSent = -1, _configSent = -1, _gameplaySent = -1;
+        const int ConfirmTicks = 15 * 60;                               // ~15 s of session updates for the server to answer
+        static object _session; static bool _helloSent; static int _waited; static double _nextClock, _nextHoles; static int _holesSent = -1, _lakesSent = -1, _configSent = -1, _gameplaySent = -1;
         internal static long ClocksIn, HolesIn, BreaksIn, BreaksOut, Hellos, LakesIn, ConfigsIn, Requests, Refused, TokensIn, Rejected;
         internal static string Last = "nothing yet", VersionNote = "no answer yet";
         static NetHello _mine;
@@ -45,14 +46,14 @@ namespace HopelessWater
             if (s == null || !s.Ready) return;
             if (!ReferenceEquals(s, _session))
             {
-                _session = s; _helloSent = false; _holesSent = -1; _lakesSent = -1; _configSent = -1; _gameplaySent = -1;
+                _session = s; _helloSent = false; _waited = 0; _holesSent = -1; _lakesSent = -1; _configSent = -1; _gameplaySent = -1;
                 _mine = null; VersionNote = "no answer yet"; _nextClock = 0; _nextHoles = 0;
                 Net.ClockFromServer = false; Net.ClockOffset = 0; Lakes.ServerSpecs = null;
                 OceanConfig.FromServer = false; TidewrightConfig.RestoreLocalGameplay();
-                Net.ClearTokens();
+                Net.BeginSession(s);
                 Net.Listen(Channel, OnMessage);
             }
-            if (!Net.Multiplayer) { Net.ServerConfirmed = true; return; }  // SP: always confirmed
+            if (!Net.Multiplayer) { Net.ServerConfirmed = Sandbox.Game.Multiplayer.Sync.IsServer; return; }  // SP: always confirmed
             double now = s.ElapsedPlayTime.TotalSeconds;
             if (Net.Authority)
             {
@@ -64,7 +65,15 @@ namespace HopelessWater
                 if (OceanConfig.Version != _configSent) { _configSent = OceanConfig.Version; SendToAllClientsWithToken(ConfigBytes()); }
                 if (TidewrightConfig.GameplayVersion != _gameplaySent) { _gameplaySent = TidewrightConfig.GameplayVersion; SendToAllClientsWithToken(GameplayConfigBytes()); }
             }
-            else if (!_helloSent) { _helloSent = true; Net.ToServer(Channel, Mine().Bytes(Hello)); Last = "said hello to the server: " + Mine().Describe(); Log.Line("net: " + Last); }
+            else
+            {
+                if (!_helloSent) { _helloSent = true; Net.ToServer(Channel, Mine().Bytes(Hello, Net.ClientNonce())); Last = "said hello to the server: " + Mine().Describe(); Log.Line("net: " + Last); }
+                if (!Net.ServerConfirmed && _waited < ConfirmTicks && ++_waited == ConfirmTicks)
+                {
+                    string notice = WaterModSuppressor.OnServerUnconfirmed(WaterModSuppressor.CurrentServerId());
+                    if (notice != null) Plugin.Say(notice);
+                }
+            }
         }
 
         // ------------------------------------------------------------------ per-client token-authenticated unicast (Viktor #531)
@@ -84,11 +93,11 @@ namespace HopelessWater
             }
         }
 
-        /// <summary>Server: send message to one client, prepending their token.</summary>
+        /// <summary>Server: send message to one client, prepending their token. Without one he could not tell it from a forgery: not sent.</summary>
         static void SendToClientWithToken(byte[] payload, ulong steamId)
         {
             var token = Net.GetClientToken(steamId);
-            if (token == null) { Net.ToPlayer(Channel, payload, steamId); return; }  // fallback for pre-token messages
+            if (token == null) return;
             var msg = new byte[Net.TokenLength + payload.Length];
             Buffer.BlockCopy(token, 0, msg, 0, Net.TokenLength);
             Buffer.BlockCopy(payload, 0, msg, Net.TokenLength, payload.Length);
@@ -176,17 +185,10 @@ namespace HopelessWater
                     Hellos++;
                     var theirs = NetHello.Read(b); string bad = NetHello.Mismatch(Mine(), theirs);
                     Log.Line("net: player " + sender + " joined with " + (theirs != null ? theirs.Describe() : "an older Hopeless Water (no version in its hello)") + (bad != null ? " -- WARNING " + bad : " (matches the server)"));
-                    // Generate and send session token to this client (Viktor #531 Fix A)
-                    var token = Net.GenerateClientToken(sender);
-                    if (token != null)
-                    {
-                        var tokenMsg = new byte[1 + Net.TokenLength];
-                        tokenMsg[0] = Token;
-                        Buffer.BlockCopy(token, 0, tokenMsg, 1, Net.TokenLength);
-                        Net.ToPlayer(Channel, tokenMsg, sender);  // Token sent without prefix (bootstrapping)
-                    }
-                    Net.ToPlayer(Channel, Mine().Bytes(Version), sender);  // Version also sent without prefix (before token stored)
-                    // Subsequent messages sent with token prefix
+                    var token = Net.IssueClientToken(sender, theirs != null ? theirs.Nonce : null);
+                    if (token == null) { Last = "a player said hello without a nonce (" + sender + "): not synchronized"; Log.Line("net: " + Last); return; }
+                    Net.ToPlayer(Channel, Net.TokenMessage(Token, theirs.Nonce, token), sender);
+                    SendToClientWithToken(Mine().Bytes(Version), sender);
                     SendToClientWithToken(ClockBytes(), sender);
                     SendToClientWithToken(HolesBytes(), sender);
                     SendToClientWithToken(ConfigBytes(), sender);
@@ -198,43 +200,28 @@ namespace HopelessWater
                 else if (b[0] == GameplayUpdate) ServerGameplayUpdate(b, sender);
                 return;
             }
-            // Client: first check for bootstrap messages (Token, Version) that don't require token validation
-            if (b[0] == Token && b.Length == 1 + Net.TokenLength)
+            // A player: only messages behind our token, and the TOKEN that echoes our nonce (Viktor #531)
+            if (!Net.FixedTimeEquals(Net.GetMyToken(), b, 0) || b.Length < Net.TokenLength + 1)
             {
+                if (b[0] != Token || !Net.AcceptToken(b)) { Rejected++; return; }
                 TokensIn++;
-                var token = new byte[Net.TokenLength];
-                Buffer.BlockCopy(b, 1, token, 0, Net.TokenLength);
-                Net.SetMyToken(token);
-                Log.Line("net: received session token from server");
+                Log.Line("net: the server confirmed Tidewright (session token accepted)");
+                string notice = WaterModSuppressor.OnServerConfirmed(WaterModSuppressor.CurrentServerId());
+                if (notice != null) Plugin.Say(notice);
                 return;
             }
-            if (b[0] == Version)
-            {
-                var server = NetHello.Read(b); string bad = NetHello.Mismatch(server, Mine());
-                VersionNote = bad == null ? "the server runs the same build (" + Mine().Describe() + ")" : "WARNING " + bad;
-                Log.Line("net: " + VersionNote);
-                if (bad != null) Plugin.Say("THE SERVER RUNS ANOTHER Tidewright: " + bad);
-                return;
-            }
-            // All other server->client messages require token validation (Viktor #531 Fix A)
-            var myToken = Net.GetMyToken();
-            if (myToken == null || b.Length < Net.TokenLength + 1)
-            {
-                // No token yet or message too short — could be spoofed, ignore silently
-                Rejected++;
-                return;
-            }
-            if (!Net.VerifySessionToken(myToken, b, 0))
-            {
-                // Token mismatch — spoofed packet, ignore
-                Rejected++;
-                return;
-            }
-            // Token valid — process the actual message after the token
             byte kind = b[Net.TokenLength];
             int payloadStart = Net.TokenLength + 1;
             switch (kind)
             {
+                case Version:
+                {
+                    var server = NetHello.Read(b, payloadStart); string bad = NetHello.Mismatch(server, Mine());
+                    VersionNote = bad == null ? "the server runs the same build (" + Mine().Describe() + ")" : "WARNING " + bad;
+                    Log.Line("net: " + VersionNote);
+                    if (bad != null) Plugin.Say("THE SERVER RUNS ANOTHER Tidewright: " + bad);
+                    break;
+                }
                 case Clock:
                 {
                     if (b.Length < payloadStart + 8) return;
@@ -304,11 +291,11 @@ namespace HopelessWater
             var q = NetRequest.Read(b); if (q == null) return;
             var a = NetRelay.Verbs(q.Text, Brand.Command);
             string level;
-            if (!Plugin.Changes(a)) { Net.ToPlayer(Channel, NetRelay.TextBytes(Reply, "the server runs only world-changing " + Brand.Command + " commands; that one runs on your own plugin"), sender); return; }
+            if (!Plugin.Changes(a)) { SendToClientWithToken(NetRelay.TextBytes(Reply, "the server runs only world-changing " + Brand.Command + " commands; that one runs on your own plugin"), sender); return; }
             if (!NetRelay.Allowed(sender, out level))
             {
                 Refused++; Log.Line("net: REFUSED '" + q.Text + "' from player " + sender + " (promote level " + level + "; needs Admin)");
-                Net.ToPlayer(Channel, NetRelay.TextBytes(Reply, "the server refused '" + q.Text + "': only an admin may change the water (your level: " + level + ")"), sender);
+                SendToClientWithToken(NetRelay.TextBytes(Reply, "the server refused '" + q.Text + "': only an admin may change the water (your level: " + level + ")"), sender);
                 return;
             }
             Requests++;
@@ -316,7 +303,7 @@ namespace HopelessWater
             var replies = Plugin.RunFor(q);
             string reply = string.Join(" | ", replies.ToArray());
             Log.Line("net: ran '" + q.Text + "' for player " + sender + " (" + level + "): " + reply);
-            Net.ToPlayer(Channel, NetRelay.TextBytes(Reply, "server: " + reply), sender);
+            SendToClientWithToken(NetRelay.TextBytes(Reply, "server: " + reply), sender);
             // the new state goes to every player in Tick (LAKES / CONFIG when their versions change)
         }
 
@@ -326,7 +313,7 @@ namespace HopelessWater
             if (!NetRelay.Allowed(sender, out level))
             {
                 Refused++; Log.Line("net: REFUSED gameplay config update from player " + sender + " (promote level " + level + "; needs Admin)");
-                Net.ToPlayer(Channel, NetRelay.TextBytes(Reply, "the server refused gameplay config change: admin required (your level: " + level + ")"), sender);
+                SendToClientWithToken(NetRelay.TextBytes(Reply, "the server refused gameplay config change: admin required (your level: " + level + ")"), sender);
                 return;
             }
             var l = NetRelay.ReadLines(b);
@@ -335,7 +322,7 @@ namespace HopelessWater
             {
                 TidewrightConfig.Save();
                 Log.Line("net: admin " + sender + " updated gameplay config; broadcasting to players");
-                Net.ToPlayer(Channel, NetRelay.TextBytes(Reply, "server: gameplay settings updated and saved"), sender);
+                SendToClientWithToken(NetRelay.TextBytes(Reply, "server: gameplay settings updated and saved"), sender);
             }
         }
 

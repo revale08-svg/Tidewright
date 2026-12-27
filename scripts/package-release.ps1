@@ -25,7 +25,7 @@ try {
     if (Test-Path $pulsarStage) { Remove-Item $pulsarStage -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $pulsarStage | Out-Null
     Copy-Item "ClientPlugin\bin\client\net48\Tidewright.dll" $pulsarStage -Force
-    Copy-Item "Tidewright.xml" $pulsarStage -Force
+    Copy-Item "PluginHub\Tidewright.xml" $pulsarStage -Force
     Copy-Item "README.md" $pulsarStage -Force
     Copy-Item "CREDITS.md" $pulsarStage -Force
 

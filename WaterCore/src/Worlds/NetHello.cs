@@ -20,6 +20,7 @@ namespace HopelessWorlds
         public string Plugin = "", Version = "", Build = "";
         public int Mats = -1;                 // voxel materials in the game's table (-1: not read)
         public string MatHash = "";
+        public byte[] Nonce;                  // a player's hello only: the server's TOKEN must echo it (Net.AcceptToken)
 
         /// <summary>This machine's hello (game thread, once the definitions are loaded).</summary>
         internal static NetHello Mine(string plugin, string version)
@@ -55,22 +56,27 @@ namespace HopelessWorlds
             return h.ToString("x16");
         }
 
-        internal byte[] Bytes(byte kind)
+        /// <summary>nonce: a player's hello carries it after everything else; the server's version answer has none.</summary>
+        internal byte[] Bytes(byte kind, byte[] nonce = null)
         {
             var ms = new MemoryStream(); var w = new BinaryWriter(ms);
             w.Write(kind); w.Write(Format); w.Write(Plugin ?? ""); w.Write(Version ?? ""); w.Write(Build ?? ""); w.Write(Mats); w.Write(MatHash ?? "");
+            if (nonce != null) w.Write(nonce);
             w.Flush(); return ms.ToArray();
         }
 
-        /// <summary>The hello in a message (after its kind byte); null if it has none (an older build's one-byte hello) or is unreadable.</summary>
-        internal static NetHello Read(byte[] b)
+        /// <summary>The hello in a message, from the offset after its kind byte; null if it has none (an older build's one-byte hello) or is
+        /// unreadable. Nonce stays null when the message does not end with exactly one.</summary>
+        internal static NetHello Read(byte[] b, int offset = 1)
         {
-            if (b == null || b.Length < 3) return null;
+            if (b == null || offset < 0 || b.Length < offset + 2) return null;
             try
             {
-                var r = new BinaryReader(new MemoryStream(b, 1, b.Length - 1));
+                var ms = new MemoryStream(b, offset, b.Length - offset); var r = new BinaryReader(ms);
                 if (r.ReadByte() != Format) return null;
-                return new NetHello { Plugin = r.ReadString(), Version = r.ReadString(), Build = r.ReadString(), Mats = r.ReadInt32(), MatHash = r.ReadString() };
+                var h = new NetHello { Plugin = r.ReadString(), Version = r.ReadString(), Build = r.ReadString(), Mats = r.ReadInt32(), MatHash = r.ReadString() };
+                if (ms.Length - ms.Position == Net.TokenLength) h.Nonce = r.ReadBytes(Net.TokenLength);
+                return h;
             }
             catch (Exception) { return null; }
         }

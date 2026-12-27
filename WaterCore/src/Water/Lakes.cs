@@ -415,8 +415,7 @@ namespace HopelessWater
             {
                 try
                 {
-                    var s = MySession.Static;
-                    lines = RecoverPreviousStorage(s == null ? null : s.CurrentPath);
+                    lines = HopelessWorlds.StorageRecovery.ReadLinesInSession(StoreName);
                     if (lines != null) Log.Line("lakes file: recovered earlier source-build storage in this world");
                 }
                 catch (Exception ex) { Log.Line("lakes file: source-build recovery failed -- " + ex); }
@@ -458,23 +457,6 @@ namespace HopelessWater
             using (var writer = utilities.WriteFileInWorldStorage(StoreName, typeof(Lakes)))
                 writer.Write(sb.ToString());
             SpecVersion++;                                   // 2026-10-31: the players get the new list (WaterNet)
-        }
-
-        static string[] RecoverPreviousStorage(string worldPath)
-        {
-            if (string.IsNullOrEmpty(worldPath)) return null;
-            string storage = Path.Combine(worldPath, "Storage");
-            if (!Directory.Exists(storage)) return null;
-            string newest = null;
-            DateTime newestTime = DateTime.MinValue;
-            foreach (string dir in Directory.GetDirectories(storage))
-            {
-                string candidate = Path.Combine(dir, StoreName);
-                if (!File.Exists(candidate)) continue;
-                DateTime modified = File.GetLastWriteTimeUtc(candidate);
-                if (modified > newestTime) { newest = candidate; newestTime = modified; }
-            }
-            return newest == null ? null : File.ReadAllLines(newest);
         }
 
         internal static void Remember(LakeSpec spec)

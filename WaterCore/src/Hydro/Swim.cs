@@ -153,7 +153,7 @@ namespace HopelessHydro
 
         static void StepPrefix(MyCharacterProxy __instance)
         {
-            if (Fault != null) return;
+            if (Fault != null || !HopelessWorlds.Net.SimAllowed) return;
             try
             {
                 var ch = CharacterOf(__instance);
@@ -192,7 +192,7 @@ namespace HopelessHydro
 
         static void ApplyPrefix(MyCharacterProxy __instance, ref Vector3 gravity)
         {
-            if (Fault != null) return;
+            if (Fault != null || !HopelessWorlds.Net.SimAllowed) return;
             try
             {
                 var ch = CharacterOf(__instance);
@@ -216,7 +216,7 @@ namespace HopelessHydro
 
         static bool FallPrefix(MyCharacterJetpackComponent __instance)
         {
-            if (Fault != null) return true;
+            if (Fault != null || !HopelessWorlds.Net.SimAllowed) return true;
             try
             {
                 var ch = __instance.Character;
@@ -357,7 +357,7 @@ namespace HopelessHydro
 
         static void PointPostfix(Vector3D worldPoint, ref float __result)
         {
-            if (Fault != null || !(__result > 0f)) return;
+            if (Fault != null || !(__result > 0f) || !HopelessWorlds.Net.SimAllowed) return;
             try
             {
                 var ch = _breather;
