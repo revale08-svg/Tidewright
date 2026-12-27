@@ -256,6 +256,20 @@ static partial class Wave15Check
             File.SetLastWriteTimeUtc(newer, new DateTime(2026, 12, 2, 0, 0, 0, DateTimeKind.Utc));
             Check(HopelessHydro.PersistPath.ToRead(world, null, tmp) == newer && StorageRecovery.FindNewest(name, null, world) == newer
                 && StorageRecovery.FindNewest("absent.txt", world) == null, "#531 recovery takes the newest file from any earlier assembly's storage folder");
+
+            bool prevManifest = SheetLakes.ManifestOn;
+            try
+            {
+                string rOff = HopelessWater.Plugin.ManifestCommand(new[] { "manifest", "off" });
+                bool offOk = !SheetLakes.ManifestOn && rOff.Contains("OFF");
+                string rStatus = HopelessWater.Plugin.ManifestCommand(new[] { "manifest" });
+                string rBad = HopelessWater.Plugin.ManifestCommand(new[] { "manifest", "bogus" });
+                bool badOk = !SheetLakes.ManifestOn && rStatus.Contains("OFF") && rBad.Contains("use /water manifest");
+                string rOn = HopelessWater.Plugin.ManifestCommand(new[] { "manifest", "on" });
+                bool onOk = SheetLakes.ManifestOn && rOn.Contains("ON");
+                Check(offOk && badOk && onOk, "#531 /water manifest [on|off|status] toggles SheetLakes.ManifestOn and rejects invalid args");
+            }
+            finally { SheetLakes.ManifestOn = prevManifest; }
         }
         finally
         {

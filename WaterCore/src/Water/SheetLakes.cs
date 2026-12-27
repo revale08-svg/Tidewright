@@ -748,6 +748,7 @@ namespace HopelessWater
         {
             Clear("session unloading");
             if (!_manifestTiles.Stop()) Log.Line("manifest tile worker: waiting for pinned storage read to unwind after unload");
+            ManifestOn = true;
             _toldNoLakes = false; _toldOceanNeedsMoving = false;
             ForgetBodies(true);
         }

@@ -790,6 +790,9 @@ namespace HopelessWater
                     case "wind":
                         WindCommand(a);
                         break;
+                    case "manifest":
+                        Say(ManifestCommand(a));
+                        break;
                     case "ocean": Ocean(a); break;
                 }
             }
@@ -872,6 +875,30 @@ namespace HopelessWater
                  + HopelessWorlds.Pixels.Status() + ". " + HopelessWorlds.FogShader.Status() + ". " + HopelessWorlds.SceneRefraction.Status() + ". sun flare: " + SunFlare.Note + ". " + Swim.Status() + ". " + GpuWater.Status() + ". " + UnderwaterEnvironmentPass.Status() + ". " + SheetLakes.ManifestStatus() + "; " + FarBodies.Describe() + ". " + SeaIceSolid.Describe() + ". " + VoxelIce.Note + ". " + BergSpawner.Note + ". berg ice: " + BergIce.Note + ". sea ice: " + SeaIce.LiveNote + ". Pocket lakes: " + Lakes.Count + (WaterMaterials.TextureError != null ? ". TEXTURES NOT WRITTEN, see log" : "")
                  + ". Log: " + Log.Path_;
         }
+        internal static string ManifestCommand(string[] a)
+        {
+            string arg = a != null && a.Length > 1 && a[1] != null ? a[1].ToLowerInvariant() : "status";
+            if (arg == "off" && a != null && a.Length == 2)
+            {
+                SheetLakes.ManifestOn = false;
+                SheetLakes.Clear("/water manifest off");
+                WaterSurfaceMap.Clear();
+                WaterBody.Refresh();
+                return "manifest water bodies OFF for this session (" + SheetLakes.ManifestStatus() + ")";
+            }
+            if (arg == "on" && a != null && a.Length == 2)
+            {
+                SheetLakes.ManifestOn = true;
+                SheetLakes.Clear("/water manifest on");
+                WaterSurfaceMap.Clear();
+                WaterBody.Refresh();
+                return "manifest water bodies ON for this session (" + SheetLakes.ManifestStatus() + ")";
+            }
+            if (arg == "status" && (a == null || a.Length <= 2))
+                return SheetLakes.ManifestStatus();
+            return "use /water manifest [on|off|status]";
+        }
+
         static void WindCommand(string[] a)
         {
             string arg = a.Length > 1 ? a[1].ToLowerInvariant() : "";
