@@ -27,6 +27,6 @@ Important gameplay &amp; compatibility notes:
 - Jakaria's Water Mod (2200451495): in single player, when hosting, and on a Torch server running Tidewright, its scripts are skipped while its fish, models and Data/WaterConfig.xml stay loaded. When you join a server, its scripts are skipped only if that server has already confirmed Tidewright. The first join keeps them, remembers the server (up to 32) and asks you to reconnect once. If a remembered server stops confirming Tidewright, it is forgotten after about 15 seconds and you are asked to reconnect. Servers without Tidewright keep Water Mod untouched, and Tidewright's ocean rendering, swimming, breath and buoyancy stay off there.
 - When Water Mod scripts are skipped, the Water Shading plugin has no Water Mod particles to shade.
 - Local files under &lt;UserDataPath&gt; (respecting -appdata): Tidewright\config.xml (settings and confirmed servers), Tidewright\ShaderCache\, HopelessWater\ and HopelessHydro\ (logs, coast and shader caches). Per-world data is stored via MyAPIGateway.Utilities world storage (survives saves cleanly).</Description>
-  <Runtimes>CLR</Runtimes>
+  <Runtimes>CLR;CoreCLR</Runtimes>
   <Platforms>Windows;Proton</Platforms>
 </PluginData>

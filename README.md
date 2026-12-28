@@ -120,11 +120,11 @@ All 24 embedded PCM audio clips are verified **CC0 1.0** (Public Domain). See [C
 
 ### Pulsar (Client)
 1. Close Space Engineers.
-2. Install **Tidewright** from Pulsar PluginHub **or** extract `Tidewright-Pulsar-v0.2.29.zip` into `%AppData%\Pulsar\Legacy\Local\Tidewright\` (`Tidewright.dll` + `Tidewright.xml`).
+2. Install **Tidewright** from Pulsar PluginHub **or** extract `Tidewright-Pulsar-v0.2.29.zip` into `%AppData%\Pulsar\Legacy\Local\Tidewright\` (or `%AppData%\Pulsar\Interim\Local\Tidewright\`) (`Tidewright.dll` + `Tidewright.xml`).
 3. Enable **Tidewright** in Pulsar and launch Space Engineers.
 4. Click **Configure** in Pulsar or type `/water config` in-game to adjust settings.
 
-> **Runtime Note (`<Runtimes>CLR</Runtimes>`):** Tidewright currently targets Pulsar Legacy (`.NET Framework 4.8`) because both Tidewright and its required dependency `Rev RenderBus` hook Space Engineers 1's Direct3D 11 `VRage.Render11` / SharpDX pipeline on `net48`. Pulsar Interim (`.NET 10`) support will be evaluated once `Rev RenderBus` and SE1 Interim DX11 interop are validated on `.NET 10`.
+> **Runtime Support (`<Runtimes>CLR;CoreCLR</Runtimes>`):** Tidewright supports both Pulsar Legacy (`.NET Framework 4.8` / `CLR`) and Pulsar Interim (`.NET 10` / `CoreCLR`) on Pulsar v2.5.0+ alongside `Rev RenderBus`.
 
 ### Torch (Dedicated Server)
 1. Stop Torch and drop `Tidewright-Torch-v0.2.29.zip` directly into Torch's `Plugins/` folder.

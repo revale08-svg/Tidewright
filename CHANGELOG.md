@@ -31,6 +31,11 @@
 
 All notable features, improvements, and bug fixes for this plugin are recorded here in reverse-chronological order.
 
+## [Unreleased] — 2026-12-28
+
+### Changed
+- **Pulsar v2.5.0 Interim (`.NET 10` / `CoreCLR`) support (`PluginHub/Tidewright.xml`, `README.md`):** Updated `<Runtimes>` from `CLR` to `CLR;CoreCLR` so PluginHub lists Tidewright on both Pulsar Legacy (`.NET Framework 4.8`) and Pulsar Interim (`.NET 10`). Verified live on both runtimes with Harmony `3.0.0-rc.11` (`0` errors).
+
 ## [0.2.29] — 2026-12-28
 
 ### Security
