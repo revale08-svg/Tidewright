@@ -60,6 +60,13 @@ namespace HopelessHydro
             string l = Legacy(save, pluginFolder); if (l != null && File.Exists(l)) return l;
             return null;
         }
+
+        /// <summary>True when a previous Hydro Restore() failed to read existing saved water and no
+        /// replacement region exists, so SaveData() must leave the existing file untouched (Viktor #531 Low #4).</summary>
+        internal static bool ShouldPreserveFailedRestore(bool restoreFailed, long regionPlanetId)
+        {
+            return restoreFailed && regionPlanetId == 0;
+        }
     }
 
     internal sealed class Saved

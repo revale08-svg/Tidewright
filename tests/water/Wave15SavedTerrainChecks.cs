@@ -270,6 +270,12 @@ static partial class Wave15Check
                 Check(offOk && badOk && onOk, "#531 /water manifest [on|off|status] toggles SheetLakes.ManifestOn and rejects invalid args");
             }
             finally { SheetLakes.ManifestOn = prevManifest; }
+
+            // Viktor #531 Low #4: failed Hydro restore must preserve existing saved file on next SaveData when Region is null
+            Check(HopelessHydro.PersistPath.ShouldPreserveFailedRestore(true, 0)
+                && !HopelessHydro.PersistPath.ShouldPreserveFailedRestore(false, 0)
+                && !HopelessHydro.PersistPath.ShouldPreserveFailedRestore(true, 12345),
+                "#531 failed Hydro restore preserves existing saved file when no replacement region exists");
         }
         finally
         {

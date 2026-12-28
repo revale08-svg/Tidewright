@@ -12,7 +12,7 @@ namespace HopelessHydro
         /// <summary>"HopelessHydro" — internal prefix for world saves and log/material names.</summary>
         internal const string Prefix = "HopelessHydro";
         internal const string ChatName = "Tidewright";
-        internal const string ProductVersion = "0.2.28";
+        internal const string ProductVersion = "0.2.29";
 
         /// <summary>"/hydro".</summary>
         internal const string Command = "/hydro";

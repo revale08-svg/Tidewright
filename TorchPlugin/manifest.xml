@@ -2,5 +2,5 @@
 <PluginManifest xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <Name>Tidewright</Name>
   <Guid>7c3e9f4a-2b8d-4e1a-9f6c-5d8a1e3b4c7f</Guid>
-  <Version>v0.2.27</Version>
+  <Version>v0.2.29</Version>
 </PluginManifest>

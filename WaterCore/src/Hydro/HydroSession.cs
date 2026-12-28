@@ -63,12 +63,12 @@ namespace HopelessHydro
         internal static int LastTriangles, LastStride, BudgetHits;
         internal static double DrawMs;
         internal static string LedgerProblem;
-        static bool _gravitySet, _controlLogged, _restoreTried;
+        static bool _gravitySet, _controlLogged, _restoreTried, _restoreFailed;
         static int _controlTries;
 
         public override void LoadData()
         {
-            Running = true; Fault = null; Updates = 0; _restoreTried = false;
+            Running = true; Fault = null; Updates = 0; _restoreTried = false; _restoreFailed = false;
             if (Net.Dedicated) { Log.Line("water session: on a dedicated server -- the rivers' region round the players, nothing drawn"); return; }   // 2026-10-29 (Torch)
             RenderHook.RequestTransparent(Look.MaterialName, Look.Material);
             RenderHook.RequestTransparent(Look.MethaneMaterialName, () => Look.MethaneMaterial(MoonLight.Code));   // 2026-10-21
@@ -82,6 +82,7 @@ namespace HopelessHydro
             Join();
             try { Clear("the session ended"); } catch (Exception ex) { Log.Line("unload threw: " + ex); }
             try { if (!Net.Dedicated) { ClearFog(); StopAudio(); } Swim.SessionEnding(); Splash.Clear(); HydrationDriver.Forget(); FarWaterLayer.Forget(); } catch { }
+            _restoreFailed = false;
             Running = false;
         }
 
@@ -161,8 +162,8 @@ namespace HopelessHydro
                     if (Sandbox.Game.Multiplayer.Sync.IsServer) Restore();      // a player's machine has no save of the server's world
                 }
             }
-            catch (Exception ex) { Log.Line("restoring the saved water threw: " + ex); }
-            if (_restoreTried && !HydrationDriver.Off)
+            catch (Exception ex) { _restoreFailed = true; Log.Line("restoring the saved water threw: " + ex); }
+            if (_restoreTried && !HydrationDriver.Off && !_restoreFailed && Net.SimAllowed)
             {
                 try { HydrationDriver.Update(); }
                 catch (Exception ex) { HydrationDriver.Off = true; Log.Line("hydration threw (turned off for this run; the water already placed stays): " + ex); Plugin.Say("planet hydration stopped -- the log says why"); }
@@ -333,6 +334,11 @@ namespace HopelessHydro
             {
                 var u = MyAPIGateway.Utilities;
                 var R = Region;
+                if (PersistPath.ShouldPreserveFailedRestore(_restoreFailed, R != null ? R.PlanetId : 0))
+                {
+                    Log.Line("world saved: preserving existing saved Hydro water because restore failed on load");
+                    return;
+                }
                 if (u != null)
                 {
                     if (R == null || R.PlanetId == 0)
@@ -358,6 +364,7 @@ namespace HopelessHydro
                     }
                     using (var bw = u.WriteBinaryFileInWorldStorage(PersistPath.FileName, typeof(HydroSession)))
                         bw.Write(bytes);
+                    _restoreFailed = false;
                     Log.Line("world saved: the water went to world storage " + PersistPath.FileName + " (" + bytes.Length + " bytes) -- " + Ledger() + ", " + Sources.Count + " source(s)");
                     return;
                 }
@@ -375,6 +382,7 @@ namespace HopelessHydro
                 using (var fs = System.IO.File.Create(tmp)) svFallback.Write(fs);
                 if (System.IO.File.Exists(f)) System.IO.File.Delete(f);
                 System.IO.File.Move(tmp, f);
+                _restoreFailed = false;
                 Log.Line("world saved: the water went to " + f + " (" + new System.IO.FileInfo(f).Length + " bytes) for " + svFallback.Note + " -- " + Ledger() + ", " + Sources.Count + " source(s)");
             }
             catch (Exception ex) { Log.Line("saving the water threw: " + ex); Plugin.Say("the water could not be saved -- see the log"); }
@@ -382,6 +390,7 @@ namespace HopelessHydro
 
         static void Restore()
         {
+            _restoreFailed = false;
             var ses0 = Sandbox.Game.World.MySession.Static;
             string f = ses0 != null ? PersistPath.ToRead(ses0.CurrentPath, ses0.WorldSavePath, Log.Folder) : null;
             byte[] bytes = f != null ? System.IO.File.ReadAllBytes(f) : null;
@@ -401,12 +410,12 @@ namespace HopelessHydro
                 }
                 catch (Exception ex) { Log.Line("saved water: import into world storage failed (" + ex.Message + ")"); }
             }
-            if (sv == null) { Log.Line("saved water NOT restored: " + err + " (" + f + ")"); Plugin.Say("the saved water could not be read -- see the log"); return; }
+            if (sv == null) { _restoreFailed = true; Log.Line("saved water NOT restored: " + err + " (" + f + ")"); Plugin.Say("the saved water could not be read -- see the log"); return; }
             VRage.ModAPI.IMyEntity e;
-            if (!MyAPIGateway.Entities.TryGetEntityById(sv.PlanetId, out e) || !(e is Sandbox.Game.Entities.MyPlanet)) { Log.Line("saved water NOT restored: its planet " + sv.PlanetId + " is not in this world"); return; }
+            if (!MyAPIGateway.Entities.TryGetEntityById(sv.PlanetId, out e) || !(e is Sandbox.Game.Entities.MyPlanet)) { _restoreFailed = true; Log.Line("saved water NOT restored: its planet " + sv.PlanetId + " is not in this world"); return; }
             var R = new Region((Sandbox.Game.Entities.MyPlanet)e, sv.Anchor, sv.N, sv.Dx);   // the size it was saved at
             string bad = sv.Into(R);
-            if (bad != null) { Log.Line("saved water NOT restored: " + bad); return; }
+            if (bad != null) { _restoreFailed = true; Log.Line("saved water NOT restored: " + bad); return; }
             Region = R;
             R.Watch();
             foreach (var s in sv.Sources) { Sources.Add(s); if (s.Id >= _nextSource) _nextSource = s.Id + 1; }
@@ -1013,7 +1022,7 @@ namespace HopelessHydro
         }
         void DrawInner()
         {
-            if (Fault != null) return;
+            if (Fault != null || !Net.SimAllowed) return;
             long tp = FrameProbe.Now();
             try { var camW = MyAPIGateway.Session != null ? MyAPIGateway.Session.Camera : null; if (camW != null) HydroWeather.Tick(camW.WorldMatrix.Translation); }
             catch (Exception ex) { Log.Line("reading the weather threw (weather on the water off): " + ex); HydroWeather.Off = true; }

@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <PluginData xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="GitHubPlugin">
-  <!-- Set Commit to the exact 40-char SHA when submitting a PluginHub PR -->
   <Id>revale08-svg/Tidewright</Id>
   <FriendlyName>Tidewright</FriendlyName>
   <Author>Revale &amp; ToothlessOneX</Author>
@@ -25,7 +24,7 @@ Includes full 35-delegate WaterModAPI v22 (channel 50271) compatibility for 3rd-
 
 Important gameplay &amp; compatibility notes:
 - EarthLike worlds receive an ocean automatically with hydrostatic crush damage and underwater block rules enabled by default (existing low-lying bases can be flooded/damaged; adjust or disable via /water config before loading if needed).
-- Jakaria's Water Mod (2200451495): in single player, when hosting, and on a Torch server running Tidewright, its scripts are skipped while its fish, models and Data/WaterConfig.xml stay loaded. When you join a server, its scripts are skipped only if that server has already confirmed Tidewright. The first join keeps them, remembers the server (up to 32) and asks you to reconnect once. If a remembered server stops confirming Tidewright, it is forgotten after about 15 seconds and you are asked to reconnect. Servers without Tidewright keep Water Mod untouched, and Tidewright's swimming, breath and buoyancy stay off there.
+- Jakaria's Water Mod (2200451495): in single player, when hosting, and on a Torch server running Tidewright, its scripts are skipped while its fish, models and Data/WaterConfig.xml stay loaded. When you join a server, its scripts are skipped only if that server has already confirmed Tidewright. The first join keeps them, remembers the server (up to 32) and asks you to reconnect once. If a remembered server stops confirming Tidewright, it is forgotten after about 15 seconds and you are asked to reconnect. Servers without Tidewright keep Water Mod untouched, and Tidewright's ocean rendering, swimming, breath and buoyancy stay off there.
 - When Water Mod scripts are skipped, the Water Shading plugin has no Water Mod particles to shade.
 - Local files under &lt;UserDataPath&gt; (respecting -appdata): Tidewright\config.xml (settings and confirmed servers), Tidewright\ShaderCache\, HopelessWater\ and HopelessHydro\ (logs, coast and shader caches). Per-world data is stored via MyAPIGateway.Utilities world storage (survives saves cleanly).</Description>
   <Runtimes>CLR</Runtimes>

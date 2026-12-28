@@ -2,7 +2,7 @@
 
 - **Type:** Pulsar Client Plugin | Torch Server Plugin
 - **Target:** Space Engineers 1.211 (Warfare 3)
-- **Current Version:** `v0.2.28`
+- **Current Version:** `v0.2.29`
 - **Slot / Bus Contract:** Client `RevRenderBus` owner `Waters`; shared resources `Tidewright/WaterSurfaceMap` and `Tidewright/OceanShoreState`. WaterModAPI v22 on channel `50271`; Water and Hydro multiplayer on `0x4857` and `0x4848`. No DiscoverseBus dependency.
 
 ---
@@ -31,12 +31,16 @@
 
 All notable features, improvements, and bug fixes for this plugin are recorded here in reverse-chronological order.
 
-## [Unreleased] — 2026-12-27
+## [0.2.29] — 2026-12-28
 
 ### Security
 - **Spoofed server messages:** a client now accepts a session token only if it repeats the random nonce sent in its hello, which reaches the server alone. The server's version message is authenticated too, and a player's token is dropped when they leave.
 
 ### Fixed
+- **Non-Tidewright multiplayer servers (visual & simulation isolation):** multiplayer clients now wait for server confirmation (`Net.SimAllowed`) and server `OceanConfig` (`FromServer`) before loading-screen priming (`BeforeStartPostfix`), adopting workshop/EarthLike ocean radii, restoring lakes, ticking `SheetLakes`, playing water audio, or drawing Hydro far-water/rings/regions (`HydroSession.Draw` & `HydrationDriver`), so vanilla and pure Water Mod servers never show a local Tidewright ocean or overlapping water.
+- **Failed Hydro restore safety:** `HydroSession.SaveData` now remembers when `Restore()` failed to read existing saved Hydro water, pauses automatic `HydrationDriver` region replacement while failed, and leaves the saved file untouched instead of overwriting it with an empty file on the next save.
+- **`/water manifest [on|off|status]`:** wired the missing chat command handler to toggle `SheetLakes.ManifestOn` and reset it to `true` on session unload.
+- **Torch release & manifest:** bumped `TorchPlugin/manifest.xml` and release packaging to `v0.2.29` (matching the nonce-verified client handshake), removed the template comment from `PluginHub/Tidewright.xml`, and documented `<Runtimes>CLR</Runtimes>` in `README.md`.
 - **World data after a plugin update:** ocean levels, river water, and suppressed underwater blocks are now found again after Pulsar rebuilds the plugin under a new assembly name.
 - **`/hydro` in multiplayer:** `pour`, `spring`, `stop`, `sea`, `fillall`, `region`, and `auto` now reach every player, and admins receive the server's replies to `/water` and `/hydro` commands.
 - **Water Mod (`2200451495`) in multiplayer:** its scripts are skipped only on servers that have confirmed Tidewright, remembered per server and forgotten if the server stops confirming. Servers without Tidewright keep Water Mod untouched.

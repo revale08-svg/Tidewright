@@ -207,6 +207,7 @@ namespace HopelessWater
             try
             {
                 if(__instance==null || string.IsNullOrEmpty(__instance.CurrentPath))return;
+                if(!HopelessWorlds.Net.SimAllowed)return; // Viktor #531 Low #3: never prime ocean on unconfirmed MP clients
                 _session=__instance;_restored=false;_configLoaded=false;_readyFor.Reset();
                 OceanConfig.Load();
                 SheetLakes.Auto=OceanConfig.AutoIce;
@@ -285,7 +286,12 @@ namespace HopelessWater
                 // The ocean uses the planet's immutable source terrain rather than streamed
                 // voxels. Restore its saved level as soon as the session is ready; only
                 // authored/ice lake rebuilding still needs the terrain-streaming grace period.
-                if (s != null && s.Ready && RenderBridge.Ready && !_configLoaded)
+                // Viktor #531 Low #3: On multiplayer clients, wait for server confirmation (Net.SimAllowed)
+                // before adopting workshop/EarthLike ocean radii, restoring lakes, or ticking SheetLakes,
+                // so servers without Tidewright never show a local Tidewright ocean.
+                bool simAllowed = HopelessWorlds.Net.SimAllowed;
+                bool configReady = simAllowed && (!HopelessWorlds.Net.Client || OceanConfig.FromServer);
+                if (configReady && s != null && s.Ready && RenderBridge.Ready && !_configLoaded)
                 {
                     OceanConfig.Load();
                     OceanConfig.AdoptWorkshopRadii();
@@ -293,7 +299,7 @@ namespace HopelessWater
                     _configLoaded = true;
                     Log.Line("world ready: saved planetary water level available before lake restoration");
                 }
-                if (s != null && s.Ready && !_restored)
+                if (configReady && s != null && s.Ready && !_restored)
                 {
                     if (!_readyFor.IsRunning) _readyFor.Start();
                     if (_readyFor.ElapsedMilliseconds >= RestoreDelayMs && RenderBridge.Ready)
@@ -314,14 +320,14 @@ namespace HopelessWater
                 Lakes.Tick(); HopelessWorlds.FrameProbe.Add("lakes", tq, aq);
                 aq = HopelessWorlds.FrameProbe.Alloc(); tq = HopelessWorlds.FrameProbe.Now();
                 Vector3D here;
-                SheetLakes.Tick(s != null && s.Ready && _configLoaded && CallerPos(out here) ? (Vector3D?)here : null);
+                SheetLakes.Tick(simAllowed && s != null && s.Ready && _configLoaded && CallerPos(out here) ? (Vector3D?)here : null);
                 HopelessWorlds.FrameProbe.Add("sheet lakes", tq, aq);
                 aq = HopelessWorlds.FrameProbe.Alloc(); tq = HopelessWorlds.FrameProbe.Now();
                 WaterBody.Refresh();
                 HopelessWorlds.FrameProbe.Add("water body refresh", tq, aq);
                 aq = HopelessWorlds.FrameProbe.Alloc(); tq = HopelessWorlds.FrameProbe.Now();
                 // Viktor #531: Gate client-only gameplay until server confirmed (SP/host always confirmed)
-                if (HopelessWorlds.Net.ServerConfirmed)
+                if (simAllowed)
                 {
                     AeroWater.Tick();
                     GridBuoyancy.Tick();                                 // 2026-10-24 grids float and feel the water's drag
@@ -333,8 +339,11 @@ namespace HopelessWater
                     HopelessWorlds.FrameProbe.Add("water gameplay", tq, aq);
                 }
                 WaterNet.Tick(s);                                    // 2026-10-29: the server's messages (clock, holes, breaks)
-                long tb = HopelessWorlds.FrameProbe.Now(); BergSpawner.Update(); HopelessWorlds.FrameProbe.Add("icebergs", tb);   // 2026-11-07: Cosmos's icebergs
-                AudioTick();
+                if (simAllowed)
+                {
+                    long tb = HopelessWorlds.FrameProbe.Now(); BergSpawner.Update(); HopelessWorlds.FrameProbe.Add("icebergs", tb);   // 2026-11-07: Cosmos's icebergs
+                    AudioTick();
+                }
                 Probe.Tick(); HopelessWorlds.FrameProbe.Add("audio+probe", tq);
             }
             catch (Exception ex) { Log.Line("update threw: " + ex); }

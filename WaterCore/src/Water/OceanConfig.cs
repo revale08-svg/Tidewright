@@ -174,6 +174,7 @@ namespace HopelessWater
                 double density;
                 if (!planetMaterials.TryGetValue(subtype, out material)) material = "Water";
                 if (densities.TryGetValue(material, out density)) TravelDensities[planet.PositionComp.GetPosition()] = density;
+                if (FromServer && HopelessWorlds.Net.Client) continue;   // server's CONFIG is authoritative (including /water ocean off)
                 if (Ratios.ContainsKey(planet.EntityId)) continue;
                 double ratio;
                 if (!map.TryGetValue(subtype, out ratio)) continue;

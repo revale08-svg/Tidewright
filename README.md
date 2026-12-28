@@ -5,7 +5,7 @@
 > [!WARNING]
 > **First Draft / Early Public Release:** This is an initial public draft release. Expect rough edges, untested hardware or mod-list combinations, occasional bugs, and breaking config/API changes as the suite matures. Always back up your saves before testing, and please report issues with your `SpaceEngineers_*.log` and Pulsar `info.log`.
 
-Tidewright **v0.2.28** is a standalone **Space Engineers 1** water plugin for **Pulsar** (client) and **Torch** (dedicated server). It brings GPU-accelerated planetary oceans, multi-elevation lakes, and flowing rivers into Space Engineers with physical hull buoyancy, vanilla submarines, survival gameplay rules, volumetric HDR underwater rendering, and full **`WaterModAPI` v22 (channel `50271`)** drop-in compatibility for third-party Workshop mods.
+Tidewright **v0.2.29** is a standalone **Space Engineers 1** water plugin for **Pulsar** (client) and **Torch** (dedicated server). It brings GPU-accelerated planetary oceans, multi-elevation lakes, and flowing rivers into Space Engineers with physical hull buoyancy, vanilla submarines, survival gameplay rules, volumetric HDR underwater rendering, and full **`WaterModAPI` v22 (channel `50271`)** drop-in compatibility for third-party Workshop mods.
 
 > **Workshop Water Mod (`2200451495`) planet packs:** Tidewright includes a toggleable script suppressor (on by default) that keeps `Data/WaterConfig.xml`, planet definitions, and mod assets mounted while skipping `2200451495`'s C# scripts to avoid double-water conflicts. When you join a multiplayer server, the scripts are skipped only if that server has already confirmed that it runs Tidewright; see [Multiplayer](#multiplayer--jakaria-water-mod-compatibility).
 
@@ -120,12 +120,14 @@ All 24 embedded PCM audio clips are verified **CC0 1.0** (Public Domain). See [C
 
 ### Pulsar (Client)
 1. Close Space Engineers.
-2. Install **Tidewright** from Pulsar PluginHub (when listed) **or** extract `Tidewright-Pulsar-v0.2.28.zip` into `%AppData%\Pulsar\Legacy\Local\Tidewright\` (`Tidewright.dll` + `Tidewright.xml`).
+2. Install **Tidewright** from Pulsar PluginHub **or** extract `Tidewright-Pulsar-v0.2.29.zip` into `%AppData%\Pulsar\Legacy\Local\Tidewright\` (`Tidewright.dll` + `Tidewright.xml`).
 3. Enable **Tidewright** in Pulsar and launch Space Engineers.
 4. Click **Configure** in Pulsar or type `/water config` in-game to adjust settings.
 
+> **Runtime Note (`<Runtimes>CLR</Runtimes>`):** Tidewright currently targets Pulsar Legacy (`.NET Framework 4.8`) because both Tidewright and its required dependency `Rev RenderBus` hook Space Engineers 1's Direct3D 11 `VRage.Render11` / SharpDX pipeline on `net48`. Pulsar Interim (`.NET 10`) support will be evaluated once `Rev RenderBus` and SE1 Interim DX11 interop are validated on `.NET 10`.
+
 ### Torch (Dedicated Server)
-1. Stop Torch and drop `Tidewright-Torch-v0.2.28.zip` directly into Torch's `Plugins/` folder.
+1. Stop Torch and drop `Tidewright-Torch-v0.2.29.zip` directly into Torch's `Plugins/` folder.
 2. Start Torch. Server gameplay rules persist in `<InstancePath>\Tidewright_Config.xml` and sync automatically to connected Pulsar clients.
 
 ---
